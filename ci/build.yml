@@ -1,0 +1,83 @@
+name: Build NDS ROM
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Host logic checks (gcc)
+        run: |
+          gcc -O2 -std=c99 -Wall -Wextra -o preview tools/preview.c source/game.c source/gfx.c
+          gcc -O2 -std=c99 -Wall -Wextra -DARM9 -Itools/nds_stub -Isource -c source/main.c -o main_host.o
+          ./preview checks
+          ./preview fuzz 20000
+
+      - name: Build ROM with devkitARM (devkitpro/devkitarm)
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            devkitpro/devkitarm:latest \
+            make -j"$(nproc)"
+
+      - name: Verify ROM output
+        run: |
+          test -s trevor-beat-ds.nds
+          ls -l trevor-beat-ds.nds
+          sha256sum trevor-beat-ds.nds | tee trevor-beat-ds.nds.sha256
+
+      - name: Upload ROM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trevor-beat-ds-nds
+          path: |
+            trevor-beat-ds.nds
+            trevor-beat-ds.nds.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: TREVOR BEAT DS ${{ github.ref_name }}
+          files: |
+            trevor-beat-ds.nds
+            trevor-beat-ds.nds.sha256
+          body: |
+            ## 🎹 TREVOR BEAT DS ${{ github.ref_name }} — 민트 '트래버(ㅌ)' 칩튠 그루브박스
+
+            devkitARM + libnds v2로 자동 빌드된 `.nds` 홈브루 ROM입니다.
+
+            ### 내려받기
+            - **`trevor-beat-ds.nds`** — ROM 본체 (TWiLight Menu++ 등에서 실행)
+            - `trevor-beat-ds.nds.sha256` — 체크섬
+
+            ### DSi에 넣는 방법 (TWiLight Menu++)
+            1. 위 `.nds` 파일을 내려받습니다.
+            2. SD카드의 `sd:/roms/nds/` 폴더에 복사합니다. (폴더가 없으면 만드세요)
+            3. DSi에서 TWiLight Menu++를 실행하고 목록에서 **TREVOR BEAT DS**를 선택합니다.
+
+            에뮬레이터(melonDS, DeSmuME, Lemuroid 등)에서는 파일을 열기만 하면 됩니다.
+
+            ### 조작
+            - **터치**: 4×16 스텝 그리드, `PLAY/STOP`, `BPM -/+`, `PAT A/B/C/D`, `PRESET`, `CLEAR`, `SAVE`, `LOAD`, `WAVE`, `NOTE`, `SOUND`, `420`
+            - **버튼**: 방향키 커서 · `A` 스텝 토글 · `B` LEAD 음정 / 드럼 액센트 · `START` 재생/정지 · `L/R` 패턴 · `X/Y` BPM · `SELECT` 프리셋
+            - **이스터에그**: BPM을 **42**로 맞추고 BPM 숫자 상자를 탭(또는 `X`+`Y` 동시에) → **420 BPM GOLD TURBO!!**
+
+            프리셋 5종: `MINT GROOVE` · `DERBY RUN` · `CHIP BOSS` · **`JUMP DASH`**(136 BPM 아케이드 보너스, 곡 제목·가사에서 영감을 받은 오리지널 칩튠 트리뷰트 패턴) · `EMPTY`
+
+            자세한 설명과 빌드 방법은 [README](https://github.com/${{ github.repository }}#readme)를 참고하세요.
+          generate_release_notes: false

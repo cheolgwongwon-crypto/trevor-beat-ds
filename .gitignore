@@ -1,0 +1,20 @@
+# build output
+build/
+*.elf
+*.nds
+*.ds.gba
+*.map
+*.d
+
+# host preview / test output
+shots/
+/preview
+/preview.exe
+*.ppm
+*.o
+
+# editor / OS junk
+.vscode/
+.idea/
+.DS_Store
+*.swp

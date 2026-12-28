@@ -1,0 +1,167 @@
+# 🎹 TREVOR BEAT DS v1.0.0 — 민트 '트래버(ㅌ)' 칩튠 그루브박스
+
+커펌된 **닌텐도 DSi (TWiLight Menu++)** 와 melonDS · DeSmuME · Lemuroid 같은 에뮬레이터에서 실제로 동작하는
+홈브루 **칩튠 드럼 머신 & 스텝 시퀀서**입니다. C 언어 + [libnds v2 (calico)](https://github.com/devkitPro/libnds) (`devkitARM`)로 작성했고,
+`DERBY DS v1.0.1`과 `TREVOR PET DS v1.1.0`에서 **실제 화이트 DSi로 검증을 마친 플랫폼 코드**
+(`powerOn(POWER_ALL_2D)` → `MODE_5_2D` → RAM 프레임버퍼 → `DC_FlushRange` → VBlank DMA → `while (pmMainLoop())`)를
+그대로 유지했습니다. 하드웨어 타이머 2/3(calico 소유)은 건드리지 않습니다.
+
+| 민트 그루브 플레이 | 420 BPM GOLD TURBO! |
+| --- | --- |
+| ![플레이](docs/screenshots/02_mint_groove_playing.png) | ![420](docs/screenshots/06_420_turbo_gold.png) |
+| **스톱 상태 (깔끔한 편집 화면)** | **`JUMP DASH` 아케이드 보너스 프리셋** |
+| ![스톱](docs/screenshots/01_stopped_mint_groove.png) | ![점프대시](docs/screenshots/09_jump_dash_playing.png) |
+| **`DERBY RUN` 140 BPM · 패턴 B** | **`CHIP BOSS` 160 BPM · 패턴 D** |
+| ![더비](docs/screenshots/07_derby_run_playing.png) | ![보스](docs/screenshots/08_chip_boss_playing.png) |
+| **BPM 42 힌트 (`TAP ME!`)** | **420 BPM!! 잠금 해제 순간** |
+| ![42](docs/screenshots/04_bpm42_hint.png) | ![420잠금해제](docs/screenshots/05_420_turbo_unlocked.png) |
+| **LEAD 음정 편집 (`NOTE C5`)** | **SAVED! 토스트** |
+| ![편집](docs/screenshots/10_edit_lead_note.png) | ![저장](docs/screenshots/11_saved_toast.png) |
+| **EMPTY 프리셋** | **패턴 라이브 전환 (`PATTERN B`)** |
+| ![빈판](docs/screenshots/12_empty_preset.png) | ![패턴전환](docs/screenshots/13_pattern_switch_toast.png) |
+
+*(스크린샷은 ROM과 **완전히 같은** `source/game.c` · `source/gfx.c` 를 PC에서 컴파일한
+`tools/preview.c`로 찍은 실제 256×192 두 화면입니다. 위=스튜디오 비주얼라이저, 아래=터치 스텝 시퀀서)*
+
+---
+
+## 🕹️ 무엇을 할 수 있나요?
+
+### 위 화면 — 스튜디오 비주얼라이저
+- 민트 `ㅌ` **트래버**가 헤드폰을 쓰고 드럼스틱을 들고 **박자에 맞춰 고개를 끄덕입니다**
+  (16분음이 아니라 **한 박자/4분음표마다** 0→6px로 정확히 동기화). 눈도 가끔 깜빡입니다.
+- **16칸 플레이헤드 LED 바**: 현재 스텝이 밝게 빛나고, 소리가 있는 스텝은 민트 테두리로 표시됩니다.
+- **4채널 EQ 미터** (`KICK` / `SNARE` / `HIHAT` / `LEAD`): 각 타격 순간 7칸 세그먼트가 차오르고 서서히 줄어듭니다.
+- 큰 **BPM** 숫자, 현재 **패턴(A/B/C/D)**, **프리셋 이름**, **PLAY/STOP** 상태, 플레이 중 떠오르는 음표,
+  그리고 `SAVED!` · `LOADED!` · `CLEARED` · `420 BPM!!` 같은 **토스트 메시지**.
+- **420 BPM GOLD TURBO** 이스터에그를 열면 배경·트래버·LED·버튼이 전부 **골드 420** 테마로 바뀌고 반짝이별이 떠다닙니다!
+
+### 아래 화면 — 터치 스텝 시퀀서
+- **4 트랙 × 16 스텝 그리드** (스타일러스/손가락으로 누르기 편한 12×26px 셀):
+  1. **`KICK`** — 170→72 Hz 피치 드롭 톤 킥 (PSG 펄스 50%)
+  2. **`SNARE`** — 노이즈 버스트 + 짧은 바디 톤
+  3. **`HIHAT`** — 짧고 밝은 하이 노이즈 틱
+  4. **`LEAD`** — **C 마이너 펜타토닉** (C4 · Eb4 · F4 · G4 · Bb4 · C5 · Eb5 · G5) 8음 스퀘어 신디사이저.
+     셀 안에 **음 번호(0~7)와 높이 막대**가 그려집니다.
+- **강조(액센트)**: 드럼 셀에 `B`를 누르면 `ACCENT`가 켜지고(흰 점 표시) 더 크게 때립니다.
+- **4 패턴(A/B/C/D)**: 재생 중에도 `PAT A/B/C/D` 버튼이나 `L`/`R`로 **실시간 전환**!
+- **5 프리셋**: `MINT GROOVE`(120) · `DERBY RUN`(140) · `CHIP BOSS`(160) · **`JUMP DASH`(136)** · `EMPTY`(120).
+  `PRESET` 버튼이나 `SELECT`로 순환하며, 불러오면 그 프리셋의 4패턴·BPM·웨이브가 한 번에 세팅됩니다.
+- **웨이브(듀티)**: `WAVE` 버튼으로 LEAD 파형을 `12% / 25% / 50% / 75%` 듀티로 변경.
+- **CLEAR**: 현재 패턴만 비웁니다. **SOUND**: 음소거 토글.
+- **SAVE / LOAD**: SD 카드에 `trevor_beat.sav` (282바이트, `TRBT` v1 + CRC32)로 저장/불러오기.
+  SD가 없으면(에뮬레이터 등) `NO SD - RAM MODE`라고 알려 주고 RAM에서 그대로 동작합니다.
+
+### 🎮 조작표
+
+| 동작 | 터치 (아래 화면) | 버튼 (NDS) |
+| --- | --- | --- |
+| 재생 / 정지 | `PLAY` / `STOP` | `START` |
+| 스텝 켜기/끄기 | 그리드 셀 탭 | 방향키로 커서 이동 + `A` |
+| LEAD 음정 바꾸기 | `NOTE` 버튼 | LEAD 행에서 `B` |
+| 드럼 액센트 | — | 드럼 행에서 `B` |
+| BPM − / + | `-` / `+` 꾹 누르면 빠르게 반복 | `X` / `Y` (꾹 누르면 반복) |
+| 패턴 A/B/C/D | `PAT A/B/C/D` 버튼 | `L` / `R` |
+| 프리셋 순환 | `PRESET` 버튼 | `SELECT` |
+| 웨이브 듀티 | `WAVE` 버튼 | — |
+| 현재 패턴 지우기 | `CLEAR` 버튼 | — |
+| 저장 / 불러오기 | `SAVE` / `LOAD` 버튼 | — |
+| 소리 켜기/끄기 | `SOUND` 버튼 | — |
+| **420 TURBO** | BPM이 42일 때 **BPM 숫자 탭** (또는 해금 후 `420` 버튼) | **`X`+`Y` 동시에** |
+
+### 🥚 숨겨진 이스터에그 — `420 BPM GOLD TURBO`
+1. `X`를 꾹 눌러(또는 `-` 터치를 꾹 눌러) BPM을 **42**로 맞추면 숫자가 금색으로 바뀌고 `42?? TAP BPM!` 토스트가 뜹니다.
+2. 그 상태에서 **BPM 숫자 상자를 터치**하면 — 짜잔! **`420 BPM!!`** 골드 테마로 폭발합니다.
+   (또는 언제든 `X`+`Y`를 동시에 누르면 잠금 해제/토글!)
+3. 한 번 해금하면 아래 오른쪽에 금색 **`420`** 버튼이 나타나 언제든 켜고 끌 수 있습니다.
+   다시 BPM 상자를 터치하거나 `-`/`+`를 누르면 원래 BPM으로 돌아옵니다.
+
+---
+
+## 🏆 `JUMP DASH` — 아케이드 보너스 프리셋 (136 BPM)
+
+`JUMP DASH`는 **픽셀 속을 점프하고 대시하며 코인을 먹는 아케이드 게임** 같은 분위기의 **오리지널 칩튠 트리뷰트 프리셋**입니다.
+곡 제목과 가사에서 영감을 받아 새로 만든 **내장 시퀀서 패턴**이며,
+- 사용자의 AI 제작곡 **"픽셀 속 점프 대시 (Remastered)" MP3를 필사(전사)한 것이 아닙니다.**
+- MP3 오디오를 포함하지 않습니다. (ROM에는 오직 PSG 칩튠만 들어 있습니다.)
+
+**FFT 분석으로 추정한 특징** — MP3 165.96초 중 가장 큰 4초 구간(158.0초~)의 지배적 피치와 추정 템포는
+**136 BPM**, 16스텝 지배음 `F-F-F-F A-A D-D F-F D-D E-E D Bb` 였습니다.
+이 지배음 **윤곽(contour)** 을 시퀀서의 8음 **C 마이너 펜타토닉**에 최대한 가깝게 옮겨 패턴 A의 LEAD를
+`6-6-6-6 7-7 5-5 6-6 5-5 6-6 5-4` (**Eb5 Eb5 Eb5 Eb5 · G5 G5 · C5 C5 · Eb5 Eb5 · C5 C5 · Eb5 Eb5 · C5 Bb4**)로 넣었습니다.
+(지배 피치 추정 기반의 근사 매핑일 뿐, 보컬/전체 멜로디를 채보한 것은 아닙니다.)
+
+| 패턴 | LEAD (0=C4 1=Eb4 2=F4 3=G4 4=Bb4 5=C5 6=Eb5 7=G5) | 느낌 |
+| --- | --- | --- |
+| **A** | `6666775566556654` | 추출된 훅 윤곽 그대로, 16분음 아케이드 리드 |
+| **B** | `6677556655445577` | 2단 점프! 통통 튀는 변주 |
+| **C** | `4455667744556677` | 코인 방 — 위아래로 굴러가는 펜타토닉 |
+| **D** | `4455667755667777` | 스테이지 클리어! 끝까지 치솟는 상승 런 |
+
+드럼도 `KICK` 바운시 싱코페이션 + `SNARE` 2·4박 + `HIHAT` 오프비트 액센트로 136 BPM에 맞춰져 있습니다.
+`SELECT`를 세 번 눌러(`MINT GROOVE → DERBY RUN → CHIP BOSS → JUMP DASH`)바로 들어 보세요!
+
+---
+
+## 💾 SD 세이브 파일 — `trevor_beat.sav`
+
+- **282바이트 고정 포맷**: `TRBT` 매직 · `version = 1` · size(282) · **CRC32**(bytes 12..281)
+- 내용: 4패턴×4트랙×16스텝(256바이트) + BPM + 웨이브 + 현재 패턴 + 420 해금 여부 + 커서 위치 + 사운드 + 프리셋.
+- ROM과 같은 폴더(TWiLight Menu++ 실행 경로)에 저장됩니다. 임시 파일(`trevor_beat.tmp`)에 쓴 뒤 교체하고,
+  깨진/잘린/미래 버전/범위 밖 값 세이브는 **조용히 거부**합니다.
+- `fatInitDefault()`가 실패하면 RAM 모드로 계속 플레이합니다.
+
+---
+
+## 🛠️ 빌드 & 테스트
+
+### NDS ROM (devkitARM + libnds v2)
+```bash
+export DEVKITPRO=/opt/devkitpro
+export DEVKITARM=$DEVKITPRO/devkitARM
+make -j$(nproc)          # -> trevor-beat-ds.nds
+```
+GitHub Actions(`.github/workflows/main.yml`)는 `devkitpro/devkitarm:latest` Docker 이미지로 자동 빌드하고,
+`v*` 태그를 푸시하면 릴리즈에 `.nds`와 `.sha256`을 첨부합니다. `ci/build.yml`에 같은 워크플로 사본이 있습니다.
+
+### 호스트 테스트 / 미리보기 (컴파일러만 있으면 됨)
+```bash
+zig cc -O2 -std=c99 -Wall -Wextra -Werror -o preview tools/preview.c source/game.c source/gfx.c
+./preview checks              # 150개 로직·타이밍(60/120/420 BPM)·프리셋·저장·터치 경계 검증
+./preview fuzz 40000          # 40,000프레임 랜덤 입력 + 렌더 불변식
+./preview shots shots         # 256x384 듀얼 스크린 PPM 스크린샷
+python3 tools/ppm2png.py shots
+```
+`source/main.c`도 같은 스텁 헤더(`tools/nds_stub/`)로 `-Wall -Wextra -Werror` 경고 0으로 컴파일 확인합니다.
+
+### DSi에 넣는 방법 (TWiLight Menu++)
+1. 릴리즈에서 `trevor-beat-ds.nds`를 내려받습니다.
+2. SD카드의 `sd:/roms/nds/` 폴더에 복사합니다.
+3. TWiLight Menu++에서 **TREVOR BEAT DS**를 실행하고, 이어폰/스피커를 준비한 뒤 `PLAY`! 🎧
+
+---
+
+## 📁 프로젝트 구조
+```
+source/game.c, game.h   하드웨어 없는 시퀀서 로직 + 256×192 두 화면 렌더러 (호스트/NDS 공용)
+source/gfx.c, gfx.h     BGR555 소프트웨어 렌더러 + 5×7 폰트
+source/font.h           ASCII 5×7 비트맵 폰트
+source/main.c           NDS 플랫폼 레이어 (libnds v2 / calico 안전 코드, PSG 보이스, libfat 저장)
+tools/preview.c         호스트 스크린샷 + 자동 테스트 하네스
+tools/ppm2png.py        PPM → 2배 선명 PNG 변환
+tools/nds_stub/         main.c 경고 검사용 libnds/libfat 스텁
+docs/screenshots/       미리보기 PNG (ROM과 같은 코드로 렌더)
+.github/workflows/      GitHub Actions 자동 빌드 / 릴리즈
+ci/build.yml            워크플로 사본
+```
+
+## ⚠️ 하드웨어 안전 메모 (libnds v2 / calico)
+- **하드웨어 타이머를 전혀 건드리지 않습니다.** 템포는 VBlank 60fps 프레임 누적기(`step_acc += bpm*4; 3600 단위`)로 계산합니다.
+- `powerOn(POWER_ALL_2D)` → `MODE_5_2D` → `bgInit(BgType_Bmp16)` → RAM 프레임버퍼 → `DC_FlushRange` → VBlank `dmaCopyWords`.
+- `while (pmMainLoop())`로 lid sleep·전원 버튼·소프트 리셋을 calico에 맡깁니다.
+- PSG: `soundPlayPSG`(채널 8~13, 6개) / `soundPlayNoise`(14~15, 2개)를 보이스 풀·스틸링으로 관리하고,
+  주파수는 안전 범위(64Hz~8kHz)로 제한합니다. 음소거 시 `soundDisable()`.
+
+---
+
+*TREVOR PET DS · DERBY DS · TREVOR BEAT DS — cheolgwongwon-crypto*
