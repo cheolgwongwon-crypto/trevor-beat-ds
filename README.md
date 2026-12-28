@@ -1,4 +1,4 @@
-# 🎹 TREVOR BEAT DS v1.1.0 — 민트 '트래버(ㅌ)' 칩튠 그루브박스 + FULL SONG
+# 🎹 TREVOR BEAT DS v1.1.1 — 민트 '트래버(ㅌ)' 칩튠 그루브박스 + FULL SONG
 
 커펌된 **닌텐도 DSi (TWiLight Menu++)** 와 melonDS · DeSmuME · Lemuroid 같은 에뮬레이터에서 실제로 동작하는
 홈브루 **칩튠 드럼 머신 & 스텝 시퀀서**입니다. C 언어 + [libnds v2 (calico)](https://github.com/devkitPro/libnds) (`devkitARM`)로 작성했고,
@@ -8,6 +8,12 @@
 
 > **v1.1.0 NEW — `SONG` 모드!** 아래 화면의 `SONG` 버튼을 누르면 내 곡 **"픽셀 속 점프 대시 (Remastered)"** 를
 > Spotify **Basic Pitch**가 MIDI로 옮긴 **2,030개 음표**를 DS PSG 6성부 톤 채널(8~13)로 **처음부터 끝까지(02:45)** 생생하게 연주합니다.
+>
+> **v1.1.1 — 실시간 60Hz 정속(real-time catch-up) 수정!** 실제 DSi에서 v1.1.0이 원곡보다 "너무 느리다"는 제보를 받고 고쳤습니다.
+> 소프트웨어 렌더링이 한 프레임에 16.67ms를 넘기면 루프가 30fps·20fps로 떨어져 박자와 `SONG` 곡이 0.5×·0.33×로 느려지던 버그입니다.
+> 이제 메인 루프는 calico의 64비트 틱 카운터(`tickGetCount()`, 523,655 Hz)로 **실제 경과한 VBlank 프레임(59.8261 Hz)** 을 세어,
+> 렌더링이 몇 프레임 걸리든 `game_update()`·PSG 보이스·징글을 **그 횟수만큼(1~6프레임) 따라잡아** 실행하고 화면은 한 번만 그립니다.
+> BPM·`02:45` 곡 시계·음 길이가 실제 시간 그대로(100%) 흐릅니다. 하드웨어 타이머 2/3은 여전히 건드리지 않고, calico가 소유한 틱 카운터를 읽기만 합니다.
 
 | 민트 그루브 플레이 | 420 BPM GOLD TURBO! |
 | --- | --- |
@@ -94,7 +100,7 @@
 | 음역 | MIDI 31..87 = **G1..D#6** (BASS 412 · MID 1,352 · LEAD 266) |
 | 세기(velocity) | 22..97 |
 | 타이밍 | 960틱 = 1초 → **16틱 = 1프레임(60fps)**, `frame = round(tick / 16)` |
-| 길이 | 마지막 노트오프 프레임 9,890 → 꼬리 10프레임 포함 **9,900프레임 = 165.00초 = 02:45** |
+| 길이 | 마지막 노트오프 프레임 9,890 → 꼬리 10프레임 포함 **9,900프레임 = 165.00초(60fps 표기) = 02:45**. 실제 59.8261Hz VBlank로는 165.48초로 원곡 MP3(165.96초)와 약 0.3% 차이 |
 | ROM 데이터 | `source/song_jump_dash.h` — `SongEvent[2030]` (6바이트 × 2,030 = **12,180바이트**) + 64칸 에너지 그래프 64바이트 |
 
 **소리내는 방법 (하드웨어 타이머 2/3 없이)**
@@ -214,13 +220,13 @@ ci/build.yml            워크플로 사본
 ```
 
 ## ⚠️ 하드웨어 안전 메모 (libnds v2 / calico)
-- **하드웨어 타이머를 전혀 건드리지 않습니다.** 템포는 VBlank 60fps 프레임 누적기(`step_acc += bpm*4; 3600 단위`)로 계산합니다.
+- **하드웨어 타이머를 전혀 건드리지 않습니다.** v1.1.1부터 메인 루프는 calico가 소유한 틱 카운터를 읽기만 해서(`tickInit()` + `tickGetCount()`, 523,655 Hz = SYSTEM_CLOCK/64) 실제 경과한 VBlank 프레임(59.8261 Hz)을 Q8 고정소수점으로 셉니다. 렌더링이 30fps로 떨어져도 `game_update()`·트리거 처리·`voices_update()`·`jingle_update()`를 **elapsed(1~6)회 따라잡아 실행**하고 렌더링은 한 번만 합니다. 입력 edge(`keys_down`/`touch_down`)는 첫 번째 따라잡기 틱에만 전달해 버튼·터치가 두 번 발동하지 않습니다. 템포는 VBlank 프레임 누적기(`step_acc += bpm*4; 3600 단위`)로 계산합니다.
 - `powerOn(POWER_ALL_2D)` → `MODE_5_2D` → `bgInit(BgType_Bmp16)` → RAM 프레임버퍼 → `DC_FlushRange` → VBlank `dmaCopyWords`.
 - `while (pmMainLoop())`로 lid sleep·전원 버튼·소프트 리셋을 calico에 맡깁니다.
 - PSG: `soundPlayPSG`(채널 8~13, 6개) / `soundPlayNoise`(14~15, 2개)를 보이스 풀·스틸링으로 관리하고,
   주파수는 안전 범위(64Hz~8kHz)로 제한합니다. 음소거 시 `soundDisable()`.
-- v1.1 SONG 보이스도 같은 6개 PSG 톤 채널(8~13)만 사용하며 SFX보다 우선 유지됩니다. `voices_update()`는 여전히
-  VBlank 프레임 카운터 기반이라 하드웨어 타이머를 전혀 쓰지 않습니다.
+- v1.1 SONG 보이스도 같은 6개 PSG 톤 채널(8~13)만 사용하며 SFX보다 우선 유지됩니다. `voices_update()`는 v1.1.1부터
+  렌더링 프레임이 아니라 **실제 VBlank 따라잡기 틱마다** 1회씩 실행되므로 음 길이도 실제 시간대로 유지되며, 하드웨어 타이머를 전혀 쓰지 않습니다.
 
 ---
 

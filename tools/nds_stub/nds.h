@@ -16,6 +16,10 @@ typedef uint64_t u64;
 #define POWER_ALL_2D 0x0001
 #define MODE_5_2D 5
 
+/* calico system clock / tick counter (calico/system/sysclock.h + tick.h) */
+#define SYSTEM_CLOCK 0x1FF61FE
+#define TICK_FREQ (SYSTEM_CLOCK / 64)
+
 typedef enum { VRAM_A_MAIN_BG = 1 } VRAM_A_TYPE;
 typedef enum { VRAM_C_SUB_BG = 3 } VRAM_C_TYPE;
 typedef enum { BgType_Bmp16 = 0 } BgType;
@@ -55,6 +59,9 @@ int soundPlayPSG(DutyCycle duty, u16 freq, u8 volume, u8 pan);
 int soundPlayNoise(u16 freq, u8 volume, u8 pan);
 void soundKill(int channel);
 void soundSetFreq(int channel, u16 freq);
+
+void tickInit(void);
+u64 tickGetCount(void);
 
 int pmMainLoop(void);
 

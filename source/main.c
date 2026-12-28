@@ -14,8 +14,12 @@
  *    exact MIDI frequency game_midi_freq() from game.c.
  *  - libnds v2 / calico owns hardware timers 2 and 3 for its tick scheduler,
  *    so this code never touches TIMER_DATA/TIMER_CR or any hardware timer.
- *    The drum machine clock is a plain frame accumulator in game.c driven by
- *    swiWaitForVBlank().
+ *    v1.1.1: the main loop reads calico's own 64-bit tick counter
+ *    (tickInit() / tickGetCount(), TICK_FREQ = SYSTEM_CLOCK/64 = 523,655 Hz)
+ *    to measure real elapsed VBlank frames (59.8261 Hz LCD refresh) and lets
+ *    the game/audio clock catch up 1..6 frames per rendered frame, so tempo,
+ *    the SONG 02:45 clock and note durations stay at 100% wall-clock speed
+ *    even when software rendering drops below 60 fps.
  *  - powerOn(POWER_ALL_2D) runs BEFORE any video register / VRAM bank setup,
  *    and the main loop is while (pmMainLoop()) so calico handles lid sleep,
  *    the power button and soft reset.
@@ -28,6 +32,19 @@
 #include "game.h"
 
 #define FB_BYTES (SCREEN_W * SCREEN_H * 2)
+
+/* ---------------------------------------------------- real-time 60 Hz clock
+ * v1.1.1 catch-up clock. calico's monotonic tick counter runs at
+ * TICK_FREQ = SYSTEM_CLOCK / 64 = 523,655 Hz (system clock 33,513,982 Hz).
+ * One DS VBlank lasts 33,513,982 / 59.8261 = 560,190 clocks = 8,752.95 ticks.
+ * We accumulate real elapsed ticks in Q8 fixed point and turn them into whole
+ * VBlank frames, so the sequencer BPM / SONG clock / PSG note lengths always
+ * follow real wall-clock time even if a rendered frame takes 2-3 VBlanks.
+ * No hardware timer register is ever touched (timers 2/3 belong to calico). */
+#define VBLANK_HZ_X10000 598261ULL        /* DS LCD refresh: 59.8261 Hz */
+#define VB_TICKS_Q8 ((u32)(((u64)TICK_FREQ * 256ULL * 10000ULL + VBLANK_HZ_X10000 / 2ULL) / VBLANK_HZ_X10000))
+#define CLOCK_MAX_FRAMES 6                /* wake-from-sleep catch-up limit */
+#define CLOCK_MAX_TICKS ((u64)(((u64)TICK_FREQ * (u64)CLOCK_MAX_FRAMES * 10000ULL + VBLANK_HZ_X10000 / 2ULL) / VBLANK_HZ_X10000))
 
 static u16 top_fb[SCREEN_W * SCREEN_H] __attribute__((aligned(32)));
 static u16 bot_fb[SCREEN_W * SCREEN_H] __attribute__((aligned(32)));
@@ -375,9 +392,11 @@ static int save_write_file(const Game *g)
 
 int main(void)
 {
-    int i;
+    int i, tick, elapsed;
     int last_sound_on;
     int sd_ok;
+    u64 clock_last;
+    u32 clock_frac;
     GameInput in;
     touchPosition tp = { 0, 0, 0, 0 };
 
@@ -410,6 +429,10 @@ int main(void)
     dmaCopyWords(3, top_fb, BG_GFX, FB_BYTES);
     dmaCopyWords(3, bot_fb, BG_GFX_SUB, FB_BYTES);
 
+    /* start calico's own tick subsystem (timers 2/3 stay owned by calico) so
+     * tickGetCount() gives us a 523,655 Hz monotonic real-time clock */
+    tickInit();
+
     game_init(&game_data);
 
     /* SD card save support is best-effort: if fatInitDefault() fails (an
@@ -425,55 +448,85 @@ int main(void)
     }
     last_sound_on = game_data.sound_on;
 
+    /* v1.1.1 real-time anchor: starts after SD init so load time is not
+     * mistaken for gameplay time */
+    clock_last = tickGetCount();
+    clock_frac = 0;
+
     /* pmMainLoop() lets calico handle lid sleep, power button and soft reset */
     while (pmMainLoop()) {
         uint16_t kd, kh;
+        u64 now, dt;
+        u32 acc;
+
+        /* ---- real-time 60 Hz catch-up clock (v1.1.1) --------------------
+         * Convert the real time elapsed since the previous loop (calico tick
+         * counter, 523,655 Hz) into DS VBlank frames (59.8261 Hz) using a Q8
+         * fixed-point accumulator. Slow software rendering makes elapsed 2-3,
+         * a fast loop makes it 1. Clamped to 1..6 so lid sleep never freezes
+         * or bursts the song clock. */
+        now = tickGetCount();
+        dt = now - clock_last;
+        clock_last = now;
+        if (dt > CLOCK_MAX_TICKS) dt = CLOCK_MAX_TICKS;
+        acc = clock_frac + (u32)dt * 256u;
+        elapsed = (int)(acc / VB_TICKS_Q8);
+        clock_frac = acc - (u32)elapsed * VB_TICKS_Q8;
+        if (elapsed < 1) elapsed = 1;
+        if (elapsed > CLOCK_MAX_FRAMES) elapsed = CLOCK_MAX_FRAMES;
 
         scanKeys();
         kd = (uint16_t)keysDown();
         kh = (uint16_t)keysHeld();
 
-        in.keys_down = kd;
         in.keys_held = kh;
         in.touch = touchRead(&tp) ? 1 : 0;
-        in.touch_down = (kd & KEY_TOUCH) ? 1 : 0;
         in.tx = (int)tp.px;
         in.ty = (int)tp.py;
 
-        game_update(&game_data, &in);
+        /* Run the game + PSG voices once per real VBlank frame. Only the
+         * FIRST catch-up tick receives the fresh keys_down / touch_down edge
+         * flags; later ticks get held state only, so one tap or button press
+         * never fires twice. Rendering happens once per loop, afterwards. */
+        for (tick = 0; tick < elapsed; tick++) {
+            in.keys_down = (tick == 0) ? kd : 0;
+            in.touch_down = (tick == 0 && (kd & KEY_TOUCH)) ? 1 : 0;
 
-        /* mute/unmute takes effect at once */
-        if (game_data.sound_on != last_sound_on) {
-            last_sound_on = game_data.sound_on;
-            voices_stop_all();
-            j_f = 0;
-            if (game_data.sound_on) soundEnable();
-            else soundDisable();
+            game_update(&game_data, &in);
+
+            /* mute/unmute takes effect at once */
+            if (game_data.sound_on != last_sound_on) {
+                last_sound_on = game_data.sound_on;
+                voices_stop_all();
+                j_f = 0;
+                if (game_data.sound_on) soundEnable();
+                else soundDisable();
+            }
+
+            /* pending SD load / save requests from the bottom screen */
+            if (game_data.load_request) {
+                int ok = 0;
+                if (game_data.save_available) ok = save_read_file(&game_data);
+                game_load_done(&game_data, ok);
+            }
+            if (game_data.save_request) {
+                int ok = 1;
+                int manual = game_data.save_manual;
+                if (game_data.save_available) ok = save_write_file(&game_data);
+                game_save_done(&game_data, ok, manual);
+            }
+
+            for (i = 0; i < game_data.trig_n; i++)
+                handle_trigger(&game_data, &game_data.trig[i]);
+            game_data.trig_n = 0;
+
+            for (i = 0; i < game_data.strig_n; i++)
+                handle_song_trigger(&game_data, &game_data.strig[i]);
+            game_data.strig_n = 0;
+
+            voices_update();
+            jingle_update(&game_data);
         }
-
-        /* pending SD load / save requests from the bottom screen */
-        if (game_data.load_request) {
-            int ok = 0;
-            if (game_data.save_available) ok = save_read_file(&game_data);
-            game_load_done(&game_data, ok);
-        }
-        if (game_data.save_request) {
-            int ok = 1;
-            int manual = game_data.save_manual;
-            if (game_data.save_available) ok = save_write_file(&game_data);
-            game_save_done(&game_data, ok, manual);
-        }
-
-        for (i = 0; i < game_data.trig_n; i++)
-            handle_trigger(&game_data, &game_data.trig[i]);
-        game_data.trig_n = 0;
-
-        for (i = 0; i < game_data.strig_n; i++)
-            handle_song_trigger(&game_data, &game_data.strig[i]);
-        game_data.strig_n = 0;
-
-        voices_update();
-        jingle_update(&game_data);
 
         game_render_top(&game_data, (uint16_t *)top_fb);
         game_render_bottom(&game_data, (uint16_t *)bot_fb);

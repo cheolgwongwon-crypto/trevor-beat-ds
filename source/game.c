@@ -1766,8 +1766,8 @@ void game_render_top(const Game *g, uint16_t *fb)
     gfx_fill_rect(fb, 5, 11, 9, 2, p->accent);
     gfx_fill_rect(fb, 5, 3, 3, 10, p->accent);
     gfx_text(fb, 19, 4, "TREVOR BEAT DS", p->accent_hi, 1);
-    gfx_text(fb, 106, 4, "v1.1", p->dim, 1);
-    if (g->song_mode) gfx_text(fb, 138, 4, "FULL SONG", p->accent_hi, 1);
+    gfx_text(fb, 106, 4, "v1.1.1", p->dim, 1);
+    if (g->song_mode) gfx_text(fb, 146, 4, "FULL SONG", p->accent_hi, 1);
 
     /* PLAY / STOP status pill */
     gfx_round_rect(fb, 203, 1, 48, 13, 6, p->accent_dark, p->accent_dim);
