@@ -127,7 +127,7 @@ GitHub Actions(`.github/workflows/main.yml`)는 `devkitpro/devkitarm:latest` Doc
 ### 호스트 테스트 / 미리보기 (컴파일러만 있으면 됨)
 ```bash
 zig cc -O2 -std=c99 -Wall -Wextra -Werror -o preview tools/preview.c source/game.c source/gfx.c
-./preview checks              # 150개 로직·타이밍(60/120/420 BPM)·프리셋·저장·터치 경계 검증
+./preview checks              # 149개 로직·타이밍(60/120/420 BPM)·프리셋·저장·터치 경계 검증
 ./preview fuzz 40000          # 40,000프레임 랜덤 입력 + 렌더 불변식
 ./preview shots shots         # 256x384 듀얼 스크린 PPM 스크린샷
 python3 tools/ppm2png.py shots
