@@ -12,7 +12,7 @@ endif
 # rom header information
 GAME_TITLE     := TREVOR BEAT DS
 GAME_SUBTITLE1 := Chiptune Groovebox
-GAME_SUBTITLE2 := v1.0.0 by cheolgwongwon-crypto
+GAME_SUBTITLE2 := v1.1.0 by cheolgwongwon-crypto
 
 include $(DEVKITARM)/ds_rules
 

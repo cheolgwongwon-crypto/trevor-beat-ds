@@ -1,10 +1,13 @@
-# 🎹 TREVOR BEAT DS v1.0.0 — 민트 '트래버(ㅌ)' 칩튠 그루브박스
+# 🎹 TREVOR BEAT DS v1.1.0 — 민트 '트래버(ㅌ)' 칩튠 그루브박스 + FULL SONG
 
 커펌된 **닌텐도 DSi (TWiLight Menu++)** 와 melonDS · DeSmuME · Lemuroid 같은 에뮬레이터에서 실제로 동작하는
 홈브루 **칩튠 드럼 머신 & 스텝 시퀀서**입니다. C 언어 + [libnds v2 (calico)](https://github.com/devkitPro/libnds) (`devkitARM`)로 작성했고,
 `DERBY DS v1.0.1`과 `TREVOR PET DS v1.1.0`에서 **실제 화이트 DSi로 검증을 마친 플랫폼 코드**
 (`powerOn(POWER_ALL_2D)` → `MODE_5_2D` → RAM 프레임버퍼 → `DC_FlushRange` → VBlank DMA → `while (pmMainLoop())`)를
 그대로 유지했습니다. 하드웨어 타이머 2/3(calico 소유)은 건드리지 않습니다.
+
+> **v1.1.0 NEW — `SONG` 모드!** 아래 화면의 `SONG` 버튼을 누르면 내 곡 **"픽셀 속 점프 대시 (Remastered)"** 를
+> Spotify **Basic Pitch**가 MIDI로 옮긴 **2,030개 음표**를 DS PSG 6성부 톤 채널(8~13)로 **처음부터 끝까지(02:45)** 생생하게 연주합니다.
 
 | 민트 그루브 플레이 | 420 BPM GOLD TURBO! |
 | --- | --- |
@@ -19,6 +22,10 @@
 | ![편집](docs/screenshots/10_edit_lead_note.png) | ![저장](docs/screenshots/11_saved_toast.png) |
 | **EMPTY 프리셋** | **패턴 라이브 전환 (`PATTERN B`)** |
 | ![빈판](docs/screenshots/12_empty_preset.png) | ![패턴전환](docs/screenshots/13_pattern_switch_toast.png) |
+| **v1.1 `SONG` 모드 — 6성부 동시 발음 (00:02)** | **v1.1 `SONG` 모드 — 절반 지점 (01:22 / 02:45)** |
+| ![song1](docs/screenshots/14_song_mode_6_voices.png) | ![song2](docs/screenshots/15_song_mode_halfway.png) |
+| **v1.1 `SONG` 모드 — 01:39 (5/6 voices)** | **v1.1 `SONG` 모드 — STOP (일시정지)** |
+| ![song3](docs/screenshots/16_song_mode_late.png) | ![song4](docs/screenshots/17_song_mode_paused.png) |
 
 *(스크린샷은 ROM과 **완전히 같은** `source/game.c` · `source/gfx.c` 를 PC에서 컴파일한
 `tools/preview.c`로 찍은 실제 256×192 두 화면입니다. 위=스튜디오 비주얼라이저, 아래=터치 스텝 시퀀서)*
@@ -68,6 +75,53 @@
 | 저장 / 불러오기 | `SAVE` / `LOAD` 버튼 | — |
 | 소리 켜기/끄기 | `SOUND` 버튼 | — |
 | **420 TURBO** | BPM이 42일 때 **BPM 숫자 탭** (또는 해금 후 `420` 버튼) | **`X`+`Y` 동시에** |
+| **전곡 `SONG` 모드 켜기/끄기** | 아래 줄 **`SONG`** 버튼 (SONG 페이지에선 `EXIT`) | **`L`+`R` 동시에** |
+| SONG 재생/정지 | `PLAY` / `STOP` | `START` |
+| SONG 처음부터 | `RESTART` | — |
+| SONG 반복 켜기/끄기 | `LOOP ON` / `LOOP OFF` | — |
+| SONG 원하는 위치로 이동 | 타임라인 그래프 탭 | — |
+
+---
+
+## 🎧 v1.1.0 `SONG` 모드 — "픽셀 속 점프 대시 (Remastered)" 전곡 MIDI 연주
+
+내 곡 **"픽셀 속 점프 대시 (Remastered)"** 를 Spotify **Basic Pitch**로 MIDI 변환한 파일을 그대로 DS 칩튠으로 연주합니다.
+
+| 사실 | 값 |
+| --- | --- |
+| 원본 MIDI | Basic Pitch 변환 파일 (16,549바이트, SMF format 1, 2트랙, `ppq = 480`, tempo 메타 없음 = 120 BPM) |
+| 음표 수 | **2,030개** note-on / 2,030개 note-off (FIFO 페어링, 유실 0) |
+| 음역 | MIDI 31..87 = **G1..D#6** (BASS 412 · MID 1,352 · LEAD 266) |
+| 세기(velocity) | 22..97 |
+| 타이밍 | 960틱 = 1초 → **16틱 = 1프레임(60fps)**, `frame = round(tick / 16)` |
+| 길이 | 마지막 노트오프 프레임 9,890 → 꼬리 10프레임 포함 **9,900프레임 = 165.00초 = 02:45** |
+| ROM 데이터 | `source/song_jump_dash.h` — `SongEvent[2030]` (6바이트 × 2,030 = **12,180바이트**) + 64칸 에너지 그래프 64바이트 |
+
+**소리내는 방법 (하드웨어 타이머 2/3 없이)**
+- `tools/midi2c.py` (파이썬 표준 라이브러리만)가 MIDI → `source/song_jump_dash.h` 를 생성합니다.
+- `game.c` 는 6개의 **보이스 슬롯(0..5)** 을 두고 매 프레임 노트를 배정합니다. 6개가 모두 바쁠 때는
+  **가장 낮은 음 = 베이스 앵커**를 보호하고, 나머지 중 `midi*2 + vel` 점수가 가장 낮은 하나만 놓칩니다
+  (= 가장 높고 큰 멜로디를 우선 유지). 그래서 2,030개 중 **2,025개가 6성부에서 울리고 5개만 생략**됩니다.
+- `main.c` 는 슬롯 0..5를 DS PSG 톤 채널 **8..13** 에 1:1로 매핑해 `soundPlayPSG` → `soundSetFreq`/`soundKill` 로
+  울립니다. 주파수는 정확히 `440 × 2^((midi-69)/12)` Hz, 안전 범위 **64..8000 Hz** 로 클램프.
+  듀티는 BASS 50% · MID 25% · LEAD 12%(+6 볼륨 보정)로 음역대가 또렷이 구분됩니다.
+- `STOP` / `SONG` 종료 / `RESTART` / 타임라인 `SEEK` 때마다 `STRIG_STOP` 을 보내 6개 채널을 모두 `soundKill` 합니다.
+  SFX·징글은 곡 보이스가 5개 이상일 때는 스스로 조용해져 곡을 방해하지 않습니다.
+
+**SONG 페이지에서 보이는 것**
+- 위 화면: 큰 **`MM:SS`** 시계와 `TOTAL 02:45`, **`VOICE n/6`** 발음 수, 곡 제목 `JUMP DASH (FULL MIDI)`,
+  **`BASS` / `MID` / `LEAD` 3밴드 EQ 미터**(실제로 울리는 보이스로 구동), 전체 폭 **진행 바**,
+  그리고 보이스 에너지에 따라 더 신나게 고개를 끄덕이는 민트 `ㅌ` **DJ 트래버**.
+- 아래 화면: `STOP/PLAY` · `RESTART` · `LOOP ON/OFF` · `SOUND` · `EXIT` 버튼,
+  `NOW PLAYING 01:22 / 02:45 50%`, **64칸 타임라인 그래프**(탭하면 그 위치로 이동),
+  **6개 보이스 스트립**(V1..V6: 음이름 · velocity · 남은 길이만큼 줄어드는 7칸 미터).
+- `SONG` 모드에서는 시퀀서 그리드·패턴·BPM·프리셋이 **잠겨** 있어 곡이 끝나고 `EXIT`(또는 `L`+`R`)로 돌아와도
+  패턴이 그대로 보존됩니다. 세이브 파일(`trevor_beat.sav`, 282바이트 v1)은 바뀌지 않았습니다.
+
+### 🔁 `LOOP` 과 끝 동작
+- `LOOP ON`(기본값): 프레임 9,899 다음에 0으로 되감아 계속 재생합니다.
+- `LOOP OFF`: 프레임 9,900에서 멈추고 `SONG END` 토스트를 띄운 뒤 6개 보이스를 모두 끕니다. `PLAY`를 누르면 처음부터 다시.
+- `STOP`은 **일시정지**(위치 유지), `PLAY`는 이어서 재생, `RESTART`는 0번 프레임부터 즉시 재생입니다.
 
 ### 🥚 숨겨진 이스터에그 — `420 BPM GOLD TURBO`
 1. `X`를 꾹 눌러(또는 `-` 터치를 꾹 눌러) BPM을 **42**로 맞추면 숫자가 금색으로 바뀌고 `42?? TAP BPM!` 토스트가 뜹니다.
@@ -84,6 +138,7 @@
 곡 제목과 가사에서 영감을 받아 새로 만든 **내장 시퀀서 패턴**이며,
 - 사용자의 AI 제작곡 **"픽셀 속 점프 대시 (Remastered)" MP3를 필사(전사)한 것이 아닙니다.**
 - MP3 오디오를 포함하지 않습니다. (ROM에는 오직 PSG 칩튠만 들어 있습니다.)
+- *(v1.1.0의 `SONG` 모드는 이 프리셋과 별개로, Basic Pitch로 변환된 MIDI 파일을 그대로 연주합니다 — 위 `SONG 모드` 절 참고!)*
 
 **FFT 분석으로 추정한 특징** — MP3 165.96초 중 가장 큰 4초 구간(158.0초~)의 지배적 피치와 추정 템포는
 **136 BPM**, 16스텝 지배음 `F-F-F-F A-A D-D F-F D-D E-E D Bb` 였습니다.
@@ -127,10 +182,11 @@ GitHub Actions(`.github/workflows/main.yml`)는 `devkitpro/devkitarm:latest` Doc
 ### 호스트 테스트 / 미리보기 (컴파일러만 있으면 됨)
 ```bash
 zig cc -O2 -std=c99 -Wall -Wextra -Werror -o preview tools/preview.c source/game.c source/gfx.c
-./preview checks              # 149개 로직·타이밍(60/120/420 BPM)·프리셋·저장·터치 경계 검증
-./preview fuzz 40000          # 40,000프레임 랜덤 입력 + 렌더 불변식
+./preview checks              # 225개 로직·타이밍·프리셋·저장·SONG 전곡 검증
+./preview fuzz 20000          # 20,000프레임 랜덤 입력 + 렌더 불변식
 ./preview shots shots         # 256x384 듀얼 스크린 PPM 스크린샷
 python3 tools/ppm2png.py shots
+python3 tools/midi2c.py input.mid source/song_jump_dash.h   # MIDI 테이블 재생성
 ```
 `source/main.c`도 같은 스텁 헤더(`tools/nds_stub/`)로 `-Wall -Wextra -Werror` 경고 0으로 컴파일 확인합니다.
 
@@ -143,10 +199,12 @@ python3 tools/ppm2png.py shots
 
 ## 📁 프로젝트 구조
 ```
-source/game.c, game.h   하드웨어 없는 시퀀서 로직 + 256×192 두 화면 렌더러 (호스트/NDS 공용)
+source/game.c, game.h   하드웨어 없는 시퀀서 + SONG 모드 로직 + 256×192 두 화면 렌더러 (호스트/NDS 공용)
+source/song_jump_dash.h v1.1 SONG 데이터 — 2,030개 SongEvent MIDI 테이블 (midi2c.py 생성, 12,180B)
 source/gfx.c, gfx.h     BGR555 소프트웨어 렌더러 + 5×7 폰트
 source/font.h           ASCII 5×7 비트맵 폰트
 source/main.c           NDS 플랫폼 레이어 (libnds v2 / calico 안전 코드, PSG 보이스, libfat 저장)
+tools/midi2c.py         표준 MIDI → source/song_jump_dash.h 변환기 (파이썬 표준 라이브러리)
 tools/preview.c         호스트 스크린샷 + 자동 테스트 하네스
 tools/ppm2png.py        PPM → 2배 선명 PNG 변환
 tools/nds_stub/         main.c 경고 검사용 libnds/libfat 스텁
@@ -161,6 +219,8 @@ ci/build.yml            워크플로 사본
 - `while (pmMainLoop())`로 lid sleep·전원 버튼·소프트 리셋을 calico에 맡깁니다.
 - PSG: `soundPlayPSG`(채널 8~13, 6개) / `soundPlayNoise`(14~15, 2개)를 보이스 풀·스틸링으로 관리하고,
   주파수는 안전 범위(64Hz~8kHz)로 제한합니다. 음소거 시 `soundDisable()`.
+- v1.1 SONG 보이스도 같은 6개 PSG 톤 채널(8~13)만 사용하며 SFX보다 우선 유지됩니다. `voices_update()`는 여전히
+  VBlank 프레임 카운터 기반이라 하드웨어 타이머를 전혀 쓰지 않습니다.
 
 ---
 

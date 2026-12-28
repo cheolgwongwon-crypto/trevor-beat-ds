@@ -111,6 +111,45 @@ static int has_trig(const Game *g, int kind, int note)
     return 0;
 }
 
+static int strig_has(const Game *g, int kind, int slot, int midi)
+{
+    int i;
+    for (i = 0; i < g->strig_n; i++) {
+        if (g->strig[i].kind != kind) continue;
+        if (slot >= 0 && g->strig[i].slot != slot) continue;
+        if (midi >= 0 && g->strig[i].midi != midi) continue;
+        return 1;
+    }
+    return 0;
+}
+
+static int strig_count(const Game *g, int kind)
+{
+    int i, n = 0;
+    for (i = 0; i < g->strig_n; i++)
+        if (g->strig[i].kind == kind) n++;
+    return n;
+}
+
+static int song_lower_bound(int frame)
+{
+    int lo = 0, hi = game_song_event_count();
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if ((int)game_song_event(mid)->frame < frame) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static int voice_has_midi(const Game *g, int midi)
+{
+    int i;
+    for (i = 0; i < SONG_VOICES; i++)
+        if (g->song_v[i].active && g->song_v[i].midi == midi) return 1;
+    return 0;
+}
+
 static int count_on(const Game *g, int pat, int track)
 {
     int s, n = 0;
@@ -315,6 +354,42 @@ static void run_shots(void)
     key(&g, GK_R);
     step(&g, 0, 0, 0, 0, 0, 0);
     shot(&g, "pattern_switch_toast");
+
+    /* ---------- 13: v1.1 SONG mode: 6 voices firing together (0:02) ---------- */
+    game_init(&g);
+    g.save_available = 1;
+    touch_down(&g, BTN_SONG_X + BTN_SONG_W / 2, BTN_SONG_Y + BTN_SONG_H / 2);
+    touch_up(&g, BTN_SONG_X + BTN_SONG_W / 2, BTN_SONG_Y + BTN_SONG_H / 2);
+    {
+        int guard = 0;
+        while (g.song_pos < 142 && guard++ < 1000) step(&g, 0, 0, 0, 0, 0, 0);
+    }
+    g.toast_t = 0;
+    shot(&g, "song_mode_6_voices");
+
+    /* ---------- 14: SONG mode halfway through (01:22 / 02:45) ---------- */
+    game_init(&g);
+    g.save_available = 1;
+    touch_down(&g, BTN_SONG_X + BTN_SONG_W / 2, BTN_SONG_Y + BTN_SONG_H / 2);
+    touch_up(&g, BTN_SONG_X + BTN_SONG_W / 2, BTN_SONG_Y + BTN_SONG_H / 2);
+    {
+        int guard = 0;
+        while (g.song_pos < 4972 && guard++ < 6000) step(&g, 0, 0, 0, 0, 0, 0);
+    }
+    g.toast_t = 0;
+    shot(&g, "song_mode_halfway");
+
+    /* ---------- 15: SONG mode paused with STOP ---------- */
+    {
+        int guard = 0;
+        while (g.song_pos < 5973 && guard++ < 2000) step(&g, 0, 0, 0, 0, 0, 0);
+    }
+    g.toast_t = 0;
+    shot(&g, "song_mode_late");
+    key(&g, GK_START);           /* pause */
+    g.toast_t = 0;
+    idle(&g, 2);
+    shot(&g, "song_mode_paused");
 }
 
 /* ============================================================ logic checks */
@@ -910,7 +985,347 @@ static void run_checks(void)
               "failed import leaves the live state untouched");
     }
 
-    /* ---------------- 11. render sanity on both screens ---------------- */
+    /* ---------------- 11. SONG MODE (v1.1): MIDI table + 6-voice player ---------------- */
+    {
+        const SongEvent *e0, *e1, *elast;
+        int n = game_song_event_count();
+        int total = game_song_total_frames();
+        int max_midi = 0, min_midi = 127, sum_dur = 0, bad = 0, max_same = 0, run = 0;
+        int i2, prev_frame = -1;
+
+        check(n == 2030, "SONG table holds all 2,030 converted Basic Pitch notes");
+        check(total == 9900 && total == 165 * 60,
+              "SONG length is 9,900 frames = 165.00 s = 02:45 (last note-off frame 9890 + 10 tail)");
+        check(strcmp(game_song_title(), "JUMP DASH (FULL MIDI)") == 0,
+              "SONG title is JUMP DASH (FULL MIDI)");
+        check(game_song_event(-1) == NULL && game_song_event(n) == NULL,
+              "song event accessor bounds are guarded");
+        e0 = game_song_event(0);
+        e1 = game_song_event(1);
+        elast = game_song_event(n - 1);
+        check(e0 && e0->frame == 11 && e0->midi == 77 && e0->dur == 18 && e0->vel == 73,
+              "first MIDI note: frame 11 (tick 178 / 16), F5 (77), 18 frames, velocity 73");
+        check(e1 && e1->frame == 29 && e1->midi == 77 && e1->dur == 11 && e1->vel == 60,
+              "second MIDI note: frame 29, F5, 11 frames, velocity 60");
+        check(elast && elast->frame == 9878 && elast->midi == 64 && elast->dur == 9 && elast->vel == 49,
+              "last MIDI note: frame 9878, E4 (64), 9 frames, velocity 49");
+        for (i2 = 0; i2 < n; i2++) {
+            const SongEvent *e = game_song_event(i2);
+            if (!e) { bad = 1; break; }
+            if ((int)e->frame < prev_frame) bad = 1;
+            if ((int)e->frame == prev_frame) run++; else run = 1;
+            if (run > max_same) max_same = run;
+            prev_frame = (int)e->frame;
+            if (e->midi < min_midi) min_midi = e->midi;
+            if (e->midi > max_midi) max_midi = e->midi;
+            if (e->dur < 2 || e->dur > 255) bad = 1;
+            if (e->vel < 1 || e->vel > 127) bad = 1;
+            if ((int)e->frame + (int)e->dur > total) bad = 1;
+            sum_dur += e->dur;
+        }
+        check(bad == 0, "every song event is sorted by frame with dur 2..255, vel 1..127 and ends before 9,900");
+        check(min_midi == 31 && max_midi == 87, "pitch range is 31..87 (G1..D#6) exactly as in the MIDI file");
+        check(max_same == 7, "max clipped note-ons sharing one 60 fps frame is 7");
+        check(sum_dur == 26895, "total sounding time is 26,895 frames (avg 13.25 frames per note)");
+        check(game_song_event(9)->frame == 129 && game_song_event(14)->frame == 135,
+              "event indices line up: index 9 = frame 129, index 14 = frame 135");
+
+        /* MIDI -> Hz */
+        check(game_midi_freq(69) == 440 && game_midi_freq(81) == 880 && game_midi_freq(60) == 262 &&
+              game_midi_freq(72) == 523 && game_midi_freq(87) == 1244,
+              "MIDI 69=A4=440 Hz, 60=C4=262 Hz, 72=C5=523 Hz, 81=A5=880 Hz, 87=D#6=1244 Hz");
+        check(game_midi_freq(31) == 64 && game_midi_freq(0) == 64 && game_midi_freq(35) == 64,
+              "notes below the PSG floor are clamped to 64 Hz");
+        check(game_midi_freq(127) == 8000 && game_midi_freq(120) == 8000,
+              "very high notes are clamped to 8000 Hz");
+        {
+            int ok = 1, prevf = 0;
+            for (i2 = 0; i2 < 128; i2++) {
+                int f = game_midi_freq(i2);
+                if (f < 64 || f > 8000 || f < prevf) ok = 0;
+                prevf = f;
+            }
+            check(ok, "all 128 MIDI frequencies stay in 64..8000 Hz and never decrease");
+        }
+        {
+            char nb[8];
+            game_midi_name(60, nb); check(strcmp(nb, "C4") == 0, "game_midi_name(60) = C4");
+            game_midi_name(31, nb); check(strcmp(nb, "G1") == 0, "game_midi_name(31) = G1");
+            game_midi_name(87, nb); check(strcmp(nb, "D#6") == 0, "game_midi_name(87) = D#6");
+            game_midi_name(69, nb); check(strcmp(nb, "A4") == 0, "game_midi_name(69) = A4");
+        }
+        check(game_song_group(31) == SONG_GROUP_BASS && game_song_group(51) == SONG_GROUP_BASS &&
+              game_song_group(52) == SONG_GROUP_MID && game_song_group(71) == SONG_GROUP_MID &&
+              game_song_group(72) == SONG_GROUP_LEAD && game_song_group(87) == SONG_GROUP_LEAD,
+              "register groups: BASS < 52 <= MID < 72 <= LEAD");
+
+        /* ---- entering SONG mode from the sequencer ---- */
+        {
+            uint8_t snap[NUM_PATTERNS][NUM_TRACKS][NUM_STEPS];
+            uint8_t old_save[SAVE_FILE_SIZE], new_save[SAVE_FILE_SIZE];
+            Game h;
+            int pat0, tr0, st0, bpm0, wave0, preset0;
+
+            game_init(&g);
+            g.save_available = 1;
+            check(g.song_mode == 0 && g.song_playing == 0 && g.song_loop == 1 && g.song_pos == 0,
+                  "init: sequencer mode, SONG stopped, loop ON");
+            key(&g, GK_START);            /* sequencer playing */
+            idle(&g, 10);
+            check(g.playing == 1, "sequencer running before SONG");
+            memcpy(snap, g.cells, sizeof snap);
+            pat0 = g.cur_pattern; tr0 = g.cur_track; st0 = g.cur_step;
+            bpm0 = g.bpm; wave0 = g.wave; preset0 = g.preset;
+
+            touch_down(&g, BTN_SONG_X + BTN_SONG_W / 2, BTN_SONG_Y + BTN_SONG_H / 2);
+            check(g.song_mode == 1 && g.song_playing == 1 && g.song_pos == 0 && g.song_next_ev == 0 &&
+                  g.song_voices == 0 && g.playing == 0 && g.step_pos == 0 && g.step_acc == 0,
+                  "tapping SONG enters the full-MIDI player (sequencer silenced, song_pos 0)");
+            check(strcmp(g.toast, "FULL SONG!!") == 0 && has_trig(&g, TRIG_SFX, SFX_PLAY),
+                  "SONG entry shows FULL SONG!! toast + PLAY blip");
+            check(strig_has(&g, STRIG_STOP, -1, -1), "SONG entry queues STRIG_STOP to silence old voices");
+            touch_up(&g, BTN_SONG_X + BTN_SONG_W / 2, BTN_SONG_Y + BTN_SONG_H / 2);
+            render_check(&g);
+
+            /* progression up to the first note at frame 11 */
+            while (g.song_pos < 10) step(&g, 0, 0, 0, 0, 0, 0);
+            check(g.song_pos == 10 && g.song_notes_fired == 0 && g.song_voices == 0,
+                  "frames 1..10: silent intro, no notes fired before frame 11");
+            step(&g, 0, 0, 0, 0, 0, 0);         /* song_pos 11 -> first note */
+            check(g.song_pos == 11 && g.song_notes_fired == 1 && g.song_voices == 1 &&
+                  g.song_v[0].active && g.song_v[0].midi == 77 && g.song_v[0].vel == 73 &&
+                  g.song_v[0].start_pos == 11 && g.song_v[0].end_pos == 29,
+                  "frame 11 fires note 1 into slot 0: F5 vel 73 for 18 frames (ends at 29)");
+            check(strig_has(&g, STRIG_ON, 0, 77), "frame 11 queues STRIG_ON slot 0 midi 77");
+            check(g.song_eq[SONG_GROUP_LEAD] >= 10 && g.song_voice_env[0] == 16,
+                  "LEAD EQ meter and voice pulse light up on the first note");
+            check(game_song_voice_segs(&g, 0) == 7 && game_song_voice_segs(&g, 1) == 0 &&
+                  game_song_voice_segs(&g, -1) == 0 && game_song_voice_segs(&g, 6) == 0,
+                  "voice strip 0 shows 7/7 segments on trigger, idle/invalid slots show 0");
+            idle(&g, 9);                        /* song_pos 20, 9 of 18 frames elapsed */
+            check(g.song_pos == 20 && game_song_voice_segs(&g, 0) == 4,
+                  "voice strip drains as the note sounds (frame 20 -> 4/7 segments)");
+            while (g.song_pos < 128) step(&g, 0, 0, 0, 0, 0, 0);
+            step(&g, 0, 0, 0, 0, 0, 0);         /* frame 129: five note-ons at once */
+            check(g.song_pos == 129 && g.song_voices == 5 && g.song_notes_fired == 14,
+                  "frame 129 fires 5 simultaneous notes -> 5 voices (14 notes fired so far)");
+            check(strig_count(&g, STRIG_ON) == 5, "frame 129 queues 5 STRIG_ON commands for the PSG layer");
+            {
+                int ok = 1;
+                for (i2 = 0; i2 < 5; i2++) {
+                    const SongEvent *e = game_song_event(9 + i2);
+                    if (!voice_has_midi(&g, e->midi)) ok = 0;
+                }
+                check(ok, "all five notes of frame 129 (53, 58, 70, 72, 77) sound on separate slots");
+            }
+            while (g.song_pos < 135) step(&g, 0, 0, 0, 0, 0, 0);
+            check(g.song_pos == 135 && g.song_voices == 6 && g.song_notes_fired == 15 &&
+                  voice_has_midi(&g, 46) && voice_has_midi(&g, 53) && voice_has_midi(&g, 77),
+                  "frame 135 adds bass G2 (46): all 6 PSG tone voices are now sounding");
+            check(g.song_eq[SONG_GROUP_BASS] > 0 && g.song_eq[SONG_GROUP_MID] > 0 &&
+                  g.song_eq[SONG_GROUP_LEAD] > 0,
+                  "all three register meters (BASS / MID / LEAD) are lit by the live voices");
+
+            /* ---- exit: patterns / sequencer state untouched ---- */
+            key(&g, GK_A); key(&g, GK_B); key(&g, GK_R); key(&g, GK_SELECT);
+            tap(&g, cell_cx(0), cell_cy(0));
+            touch_down(&g, BTN_BPM_MINUS_X + 5, BTN_PLAY_Y + 10);
+            touch_up(&g, BTN_BPM_MINUS_X + 5, BTN_PLAY_Y + 10);
+            check(memcmp(g.cells, snap, sizeof snap) == 0 && g.cur_pattern == pat0 &&
+                  g.bpm == bpm0 && g.preset == preset0,
+                  "while the SONG page is up, grid keys, grid touches and BPM taps are ignored");
+            tap(&g, SG_EXIT_X + SG_EXIT_W / 2, SG_TOP_Y + SG_TOP_H / 2);
+            check(g.song_mode == 0 && g.song_playing == 0 && g.song_pos == 0 && g.song_voices == 0 &&
+                  strcmp(g.toast, "SEQUENCER") == 0,
+                  "EXIT button returns to the sequencer page (SEQUENCER toast, song stopped)");
+            check(memcmp(g.cells, snap, sizeof snap) == 0 && g.cur_pattern == pat0 &&
+                  g.bpm == bpm0 && g.wave == wave0 && g.preset == preset0 &&
+                  g.cur_track == tr0 && g.cur_step == st0 && g.playing == 0,
+                  "patterns, BPM, wave, preset and cursor are untouched after the SONG session");
+            render_check(&g);
+            key(&g, GK_START);
+            check(g.playing == 1 && g.step_pos == 0 && has_trig(&g, TRIG_KICK, -1),
+                  "sequencer plays normally again right after leaving SONG mode");
+            key(&g, GK_START);
+
+            /* L+R physical shortcut toggles SONG mode both ways */
+            game_init(&g);
+            key(&g, GK_L | GK_R);
+            check(g.song_mode == 1 && g.song_playing == 1 && g.song_pos == 0,
+                  "L+R together enters SONG mode (keyboard shortcut)");
+            idle(&g, 5);
+            key(&g, GK_L | GK_R);
+            check(g.song_mode == 0 && g.song_playing == 0 && g.song_voices == 0 &&
+                  strig_has(&g, STRIG_STOP, -1, -1),
+                  "L+R again leaves SONG mode and queues STRIG_STOP");
+
+            /* v1 save layout is byte-identical for the same sequencer state */
+            game_init(&h);
+            check(game_export_save(&h, old_save, SAVE_FILE_SIZE) == SAVE_FILE_SIZE,
+                  "v1 save export still returns 282 bytes");
+            game_init(&g);
+            key(&g, GK_L | GK_R);
+            idle(&g, 200);
+            key(&g, GK_L | GK_R);
+            check(game_export_save(&g, new_save, SAVE_FILE_SIZE) == SAVE_FILE_SIZE &&
+                  memcmp(old_save, new_save, SAVE_FILE_SIZE) == 0,
+                  "a SONG session leaves the 282-byte TRBT v1 save byte-identical (no new fields)");
+            /* an existing v1 save still imports, even from inside SONG mode */
+            game_init(&g);
+            key(&g, GK_L | GK_R);
+            idle(&g, 100);
+            check(game_import_save(&g, old_save, SAVE_FILE_SIZE) == 1 && g.song_mode == 0 &&
+                  g.song_playing == 0 && g.song_voices == 0 && g.playing == 0 &&
+                  strcmp(g.toast, "LOADED!") == 0,
+                  "loading a v1 save during SONG mode exits SONG mode and loads cleanly");
+        }
+
+        /* ---- full song pass with loop OFF: 2025 fired, 5 dropped, max 6 voices ---- */
+        {
+            int f, on_cnt = 0, stop_cnt = 0, max_voices = 0, bad_slot = 0, bad_range = 0;
+            int ended_at = -1, saw135 = 0, saw1332 = 0, eq_all3 = 0, bad_pos = 0;
+
+            game_init(&g);
+            g.save_available = 1;
+            touch_down(&g, BTN_SONG_X + BTN_SONG_W / 2, BTN_SONG_Y + BTN_SONG_H / 2);
+            touch_up(&g, BTN_SONG_X + BTN_SONG_W / 2, BTN_SONG_Y + BTN_SONG_H / 2);
+            tap(&g, SG_LOOP_X + SG_LOOP_W / 2, SG_TOP_Y + SG_TOP_H / 2);
+            check(g.song_loop == 0 && strcmp(g.toast, "LOOP OFF") == 0,
+                  "LOOP button toggles looping off (LOOP OFF toast)");
+            touch_down(&g, SG_RESTART_X + SG_RESTART_W / 2, SG_TOP_Y + SG_TOP_H / 2);
+            check(g.song_pos == 0 && g.song_next_ev == 0 && g.song_playing == 1 &&
+                  strcmp(g.toast, "RESTART") == 0,
+                  "RESTART from paused/stopped runs from frame 0");
+            touch_up(&g, SG_RESTART_X + SG_RESTART_W / 2, SG_TOP_Y + SG_TOP_H / 2);
+            check(g.song_pos == 1, "one frame after RESTART the song is at frame 1");
+
+            for (f = 0; f < 9940; f++) {
+                step(&g, 0, 0, 0, 0, 0, 0);
+                for (i2 = 0; i2 < g.strig_n; i2++) {
+                    const SongTrigger *tr = &g.strig[i2];
+                    if (tr->kind == STRIG_ON) {
+                        on_cnt++;
+                        if (tr->slot >= SONG_VOICES) bad_slot = 1;
+                        if (tr->midi < 31 || tr->midi > 87 || tr->dur < 2 || tr->dur > 255) bad_range = 1;
+                    } else if (tr->kind == STRIG_STOP) stop_cnt++;
+                }
+                if (g.song_voices > max_voices) max_voices = g.song_voices;
+                if (g.song_pos == 135 && g.song_voices == 6 && g.song_notes_fired == 15) saw135 = 1;
+                if (g.song_pos == 1332 && g.song_notes_dropped == 1) {
+                    /* 7 candidates for 6 voices: 48 (bass anchor) and 84 (highest lead)
+                     * are kept, newcomer 60 (score 171, the lowest) is skipped */
+                    if (g.song_voices == 6 && voice_has_midi(&g, 48) && voice_has_midi(&g, 84) &&
+                        !voice_has_midi(&g, 60)) saw1332 = 1;
+                }
+                if (g.song_eq[0] > 0 && g.song_eq[1] > 0 && g.song_eq[2] > 0) eq_all3 = 1;
+                if (g.song_playing && (g.song_pos < 0 || g.song_pos >= total)) bad_pos = 1;
+                if (g.song_playing == 0 && ended_at < 0) ended_at = f;
+            }
+            printf("  SONG full pass: on=%d stop=%d max_voices=%d fired=%d dropped=%d ended_at=%d\n",
+                   on_cnt, stop_cnt, max_voices, g.song_notes_fired, g.song_notes_dropped, ended_at);
+            check(saw135, "full pass: frame 135 reaches 6 sounding voices with 15 notes fired");
+            check(saw1332, "full pass: 6-voice saturation at frame 1332 keeps bass anchor 48 + lead 84, drops newcomer 60");
+            check(eq_all3, "full pass: BASS, MID and LEAD meters are all lit at some point");
+            check(bad_slot == 0 && bad_range == 0, "full pass: every STRIG_ON has slot 0..5, midi 31..87, dur 2..255");
+            check(max_voices == 6 && bad_pos == 0, "full pass: at most 6 voices and song_pos always inside 0..9899 while playing");
+            check(g.song_playing == 0 && g.song_pos == total && ended_at > 9800 &&
+                  g.song_next_ev == n && g.song_voices == 0 && stop_cnt >= 1,
+                  "loop OFF: song stops exactly at frame 9,900 with all events consumed and a STRIG_STOP queued");
+            check(strcmp(g.toast, "SONG END") == 0,
+                  "loop OFF end shows the SONG END toast");
+            {
+                int any = 0;
+                for (i2 = 0; i2 < SONG_VOICES; i2++) if (g.song_v[i2].active) any = 1;
+                check(any == 0 && g.song_eq[0] == 0 && g.song_eq[1] == 0 && g.song_eq[2] == 0,
+                      "clean stop: every voice slot and EQ meter is cleared");
+            }
+            check(g.song_notes_fired == 2025 && g.song_notes_dropped == 5 &&
+                  g.song_notes_fired + g.song_notes_dropped == 2030 && on_cnt == 2025,
+                  "all 2,030 notes are accounted for: 2,025 fired on 6 voices + 5 dropped");
+            touch_down(&g, BTN_PLAY_X + BTN_PLAY_W / 2, BTN_PLAY_Y + BTN_PLAY_H / 2);
+            check(g.song_playing == 1 && g.song_pos == 0 && g.song_next_ev == 0 &&
+                  strcmp(g.toast, "PLAY") == 0,
+                  "PLAY after SONG END restarts from frame 0");
+            touch_up(&g, BTN_PLAY_X + BTN_PLAY_W / 2, BTN_PLAY_Y + BTN_PLAY_H / 2);
+        }
+
+        /* ---- loop ON: wrap at the end and keep playing ---- */
+        {
+            int exp;
+            game_init(&g);
+            g.save_available = 1;
+            key(&g, GK_L | GK_R);
+            touch_down(&g, SG_BAR_X + SG_BAR_W - 2, SG_BAR_Y + SG_BAR_H / 2);
+            exp = ((SG_BAR_W - 2) * total) / SG_BAR_W;
+            check(g.song_pos == exp && g.song_next_ev == song_lower_bound(exp),
+                  "timeline tap seeks: frame = (tx - SG_BAR_X) * total / SG_BAR_W, next_ev = lower_bound");
+            check(strcmp(g.toast, "SEEK") == 0 && strig_has(&g, STRIG_STOP, -1, -1),
+                  "seek shows the SEEK toast and clears sounding voices (STRIG_STOP)");
+            touch_up(&g, SG_BAR_X + SG_BAR_W - 2, SG_BAR_Y + SG_BAR_H / 2);
+            {
+                int f, saw_stop = 0, wrapped = 0, prev_pos = g.song_pos;
+                for (f = 0; f < 120; f++) {
+                    step(&g, 0, 0, 0, 0, 0, 0);
+                    if (strig_has(&g, STRIG_STOP, -1, -1)) saw_stop = 1;
+                    if (g.song_pos < prev_pos) wrapped = 1;
+                    prev_pos = g.song_pos;
+                }
+                check(wrapped && saw_stop && g.song_playing == 1 && g.song_pos < 60 &&
+                      g.song_next_ev > 0 && g.song_voices >= 1,
+                      "loop ON: wraps from 9,899 to 0, queues STRIG_STOP and keeps playing (note 1 re-fires)");
+                check(g.song_pos == (exp + 1 + 120) - total,
+                      "wrap position is exact: (seek + frames elapsed) mod 9,900");
+            }
+        }
+
+        /* ---- pause / resume / RESTART ---- */
+        {
+            game_init(&g);
+            g.save_available = 1;
+            key(&g, GK_L | GK_R);
+            idle(&g, 36);
+            check(g.song_pos == 36 && g.song_playing == 1 && g.song_voices == 1,
+                  "song plays frame by frame: 36 frames -> song_pos 36 with 1 sounding voice");
+            key(&g, GK_START);
+            check(g.song_playing == 0 && g.song_pos == 37 && g.song_voices == 0 &&
+                  strcmp(g.toast, "STOP") == 0 && strig_has(&g, STRIG_STOP, -1, -1),
+                  "START in SONG mode stops (STOP toast): voices cleared, STRIG_STOP queued, pos kept at 37");
+            {
+                int any = 0;
+                for (i2 = 0; i2 < SONG_VOICES; i2++) if (g.song_v[i2].active) any = 1;
+                check(any == 0 && g.song_eq[0] == 0 && g.song_eq[1] == 0 && g.song_eq[2] == 0,
+                      "clean stop: every voice slot and EQ meter is zeroed");
+            }
+            key(&g, GK_START);
+            check(g.song_playing == 1 && g.song_pos == 37 && strcmp(g.toast, "PLAY") == 0,
+                  "START again resumes from frame 37");
+            idle(&g, 5);
+            check(g.song_pos == 42, "resumed song advances frame-accurately (37 -> 42)");
+            touch_down(&g, SG_RESTART_X + SG_RESTART_W / 2, SG_TOP_Y + SG_TOP_H / 2);
+            check(g.song_pos == 0 && g.song_next_ev == 0 && g.song_playing == 1 &&
+                  strcmp(g.toast, "RESTART") == 0 && strig_has(&g, STRIG_STOP, -1, -1),
+                  "RESTART button jumps back to frame 0 and keeps playing");
+            touch_up(&g, SG_RESTART_X + SG_RESTART_W / 2, SG_TOP_Y + SG_TOP_H / 2);
+        }
+
+        /* ---- SONG page toolbar: SOUND + EXIT hit boxes ---- */
+        {
+            game_init(&g);
+            key(&g, GK_L | GK_R);
+            tap(&g, SG_SOUND_X + SG_SOUND_W / 2, SG_TOP_Y + SG_TOP_H / 2);
+            check(g.sound_on == 0 && strcmp(g.toast, "MUTED") == 0 && g.song_mode == 1,
+                  "SONG page SOUND button mutes without leaving the song page");
+            tap(&g, SG_SOUND_X + SG_SOUND_W / 2, SG_TOP_Y + SG_TOP_H / 2);
+            check(g.sound_on == 1 && strcmp(g.toast, "SOUND ON") == 0, "SONG page SOUND button unmutes");
+            tap(&g, BTN_PLAY_X + BTN_PLAY_W / 2, BTN_PLAY_Y + BTN_PLAY_H / 2);
+            check(g.song_playing == 0 && strcmp(g.toast, "STOP") == 0, "SONG page PLAY/STOP pauses the song");
+            tap(&g, BTN_PLAY_X + BTN_PLAY_W / 2, BTN_PLAY_Y + BTN_PLAY_H / 2);
+            check(g.song_playing == 1 && strcmp(g.toast, "PLAY") == 0, "SONG page PLAY resumes the song");
+            render_check(&g);
+        }
+    }
+
+    /* ---------------- 12. render sanity on both screens ---------------- */
     game_init(&g);
     render_check(&g);
     printf("check ok: initial render is opaque and colourful on both screens\n");
@@ -922,6 +1337,26 @@ static void run_checks(void)
     idle(&g, 10);
     render_check(&g);
     printf("check ok: 420 TURBO gold render is opaque and colourful on both screens\n");
+
+    /* v1.1 SONG page render: stopped, playing with 6 voices, and in gold turbo */
+    game_init(&g);
+    key(&g, GK_L | GK_R);
+    render_check(&g);
+    {
+        int guard = 0;
+        while (g.song_pos < 142 && guard++ < 400) step(&g, 0, 0, 0, 0, 0, 0);
+    }
+    render_check(&g);
+    printf("check ok: SONG page render (6 active voices) is opaque and colourful on both screens\n");
+    key(&g, GK_START);
+    render_check(&g);
+    printf("check ok: SONG page paused render is opaque and colourful on both screens\n");
+    game_init(&g);
+    step(&g, GK_X | GK_Y, GK_X | GK_Y, 0, 0, 0, 0);   /* unlock gold turbo */
+    key(&g, GK_L | GK_R);
+    idle(&g, 30);
+    render_check(&g);
+    printf("check ok: SONG page gold TURBO render is opaque and colourful on both screens\n");
 
     printf("ALL CHECKS PASSED\n");
 }
@@ -1006,6 +1441,56 @@ static void run_fuzz(long frames, unsigned seed)
                             printf("INVARIANT FAIL (cell bits) at frame %ld\n", f);
                             exit(2);
                         }
+        }
+        /* v1.1 SONG mode invariants */
+        if (g.song_mode < 0 || g.song_mode > 1 || g.song_playing < 0 || g.song_playing > 1 ||
+            g.song_loop < 0 || g.song_loop > 1 ||
+            g.song_pos < 0 || g.song_pos > game_song_total_frames() ||
+            g.song_next_ev < 0 || g.song_next_ev > game_song_event_count() ||
+            g.song_voices < 0 || g.song_voices > SONG_VOICES ||
+            g.strig_n < 0 || g.strig_n > MAX_SONG_TRIG ||
+            g.song_notes_fired < 0 || g.song_notes_dropped < 0 ||
+            g.song_eq[0] < 0 || g.song_eq[0] > 16 || g.song_eq[1] < 0 || g.song_eq[1] > 16 ||
+            g.song_eq[2] < 0 || g.song_eq[2] > 16) {
+            printf("INVARIANT FAIL (song) at frame %ld mode=%d playing=%d pos=%d next=%d voices=%d strig=%d\n",
+                   f, g.song_mode, g.song_playing, g.song_pos, g.song_next_ev, g.song_voices, g.strig_n);
+            exit(2);
+        }
+        if (!g.song_mode && (g.song_playing || g.song_voices)) {
+            printf("INVARIANT FAIL (song outside mode) at frame %ld\n", f);
+            exit(2);
+        }
+        {
+            int v2, active2 = 0;
+            for (v2 = 0; v2 < SONG_VOICES; v2++) {
+                if (g.song_v[v2].active) {
+                    active2++;
+                    if (g.song_v[v2].midi < 1 || g.song_v[v2].midi > 127) {
+                        printf("INVARIANT FAIL (song voice midi) at frame %ld\n", f);
+                        exit(2);
+                    }
+                    if (g.song_v[v2].end_pos <= g.song_pos && g.song_playing) {
+                        /* voices are released at end_pos before new notes fire */
+                        printf("INVARIANT FAIL (stale voice) at frame %ld\n", f);
+                        exit(2);
+                    }
+                }
+                if (g.song_voice_env[v2] < 0 || g.song_voice_env[v2] > 16) {
+                    printf("INVARIANT FAIL (song env) at frame %ld\n", f);
+                    exit(2);
+                }
+            }
+            if (active2 != g.song_voices) {
+                printf("INVARIANT FAIL (voice count %d vs %d) at frame %ld\n", active2, g.song_voices, f);
+                exit(2);
+            }
+            for (v2 = 0; v2 < g.strig_n; v2++) {
+                const SongTrigger *tr = &g.strig[v2];
+                if (tr->kind == STRIG_ON && (tr->slot >= SONG_VOICES || tr->midi > 127 || tr->dur < 1)) {
+                    printf("INVARIANT FAIL (song trig) at frame %ld\n", f);
+                    exit(2);
+                }
+            }
         }
         if ((f % 53) == 0) {
             render_check(&g);

@@ -75,6 +75,41 @@ typedef struct {
     uint8_t dur;     /* duration hint in frames */
 } BeatTrigger;
 
+/* ---- SONG MODE (v1.1.0): full MIDI performance on the 6 PSG tone channels ---- */
+#define SONG_VOICES    6
+#define MAX_SONG_TRIG  24
+
+/* one converted MIDI note (source/song_jump_dash.h); 5 data bytes -> 6 bytes in ROM */
+typedef struct {
+    uint16_t frame;   /* onset frame at 60 fps (round(tick / 16)) */
+    uint8_t  midi;    /* MIDI note number 0..127 (31..87 in this song = G1..D#6) */
+    uint8_t  dur;     /* sounding length in frames (>= 2, capped at 255) */
+    uint8_t  vel;     /* MIDI velocity 1..127 */
+} SongEvent;
+
+/* queued song-voice commands for the platform audio layer (main.c):
+ * logical slot 0..5 maps directly onto PSG tone channel 8+slot */
+enum { STRIG_ON = 0, STRIG_OFF, STRIG_STOP };
+
+typedef struct {
+    uint8_t  kind;    /* STRIG_* */
+    uint8_t  slot;    /* voice slot 0..5 */
+    uint8_t  midi;    /* STRIG_ON: MIDI pitch */
+    uint8_t  vel;     /* STRIG_ON: MIDI velocity */
+    uint16_t dur;     /* STRIG_ON: frames */
+} SongTrigger;
+
+/* runtime model of the 6 hardware voices */
+typedef struct {
+    uint8_t  active;
+    uint8_t  midi;
+    uint8_t  vel;
+    uint16_t start_pos;  /* song frame the note started */
+    uint16_t end_pos;    /* song frame the note stops sounding */
+} SongVoice;
+
+enum { SONG_GROUP_BASS = 0, SONG_GROUP_MID, SONG_GROUP_LEAD };
+
 typedef struct {
     uint16_t keys_down;
     uint16_t keys_held;
@@ -127,14 +162,19 @@ static inline uint8_t cell_make(int on, int note, int accent)
 #define CTRL_Y2          170
 #define CTRL_H           21
 
+/* row 1: preset / clear / save / load / SONG (v1.1 full MIDI player) */
 #define BTN_PRESET_X     2
-#define BTN_PRESET_W     121
-#define BTN_CLEAR_X      125
-#define BTN_CLEAR_W      41
-#define BTN_SAVE_X       167
-#define BTN_SAVE_W       42
-#define BTN_LOAD_X       210
-#define BTN_LOAD_W       43
+#define BTN_PRESET_W     82
+#define BTN_CLEAR_X      86
+#define BTN_CLEAR_W      40
+#define BTN_SAVE_X       127
+#define BTN_SAVE_W       40
+#define BTN_LOAD_X       168
+#define BTN_LOAD_W       40
+#define BTN_SONG_X       209
+#define BTN_SONG_Y       CTRL_Y1
+#define BTN_SONG_W       45
+#define BTN_SONG_H       CTRL_H
 
 #define BTN_WAVE_X       2
 #define BTN_WAVE_W       84
@@ -144,6 +184,31 @@ static inline uint8_t cell_make(int on, int note, int accent)
 #define BTN_SOUND_W      48
 #define BTN_420_X        203
 #define BTN_420_W        50
+
+/* ---- SONG page (v1.1) bottom touch layout ---- */
+#define SG_TOP_Y         2
+#define SG_TOP_H         20
+#define SG_RESTART_X     50
+#define SG_RESTART_W     54
+#define SG_LOOP_X        106
+#define SG_LOOP_W        60
+#define SG_SOUND_X       168
+#define SG_SOUND_W       44
+#define SG_EXIT_X        214
+#define SG_EXIT_W        40
+
+/* timeline overview / seek bar (64 energy bins + playhead) */
+#define SG_BAR_X         9
+#define SG_BAR_Y         69
+#define SG_BAR_W         238
+#define SG_BAR_H         27
+
+/* 6 live voice strips */
+#define SG_VOICE_X0      6
+#define SG_VOICE_Y       104
+#define SG_VOICE_W       39
+#define SG_VOICE_H       60
+#define SG_VOICE_STRIDE  41
 
 /* ---- save file format: "TRBT" v1, 282 bytes, CRC32 over bytes 12..281 ---- */
 #define SAVE_FILE_NAME "trevor_beat.sav"
@@ -194,6 +259,21 @@ typedef struct {
     /* triggers queued for the platform audio layer this frame */
     BeatTrigger trig[MAX_TRIG];
     int trig_n;
+
+    /* ---- v1.1 SONG MODE (transient: never serialised into the v1 save) ---- */
+    int song_mode;         /* 1 = full-MIDI SONG page active */
+    int song_playing;      /* 1 = song transport running */
+    int song_loop;         /* 1 = wrap at the end (default on) */
+    int song_pos;          /* song frame 0..SONG_TOTAL_FRAMES */
+    int song_next_ev;      /* next song_jump_dash_events[] index to fire */
+    int song_voices;       /* active voices 0..6 */
+    int song_notes_fired;  /* notes sent to the 6 voices this session */
+    int song_notes_dropped;/* notes skipped when all 6 voices were busy */
+    int song_voice_env[SONG_VOICES]; /* 0..16 pulse that decays after each note-on */
+    int song_eq[3];        /* BASS / MID / LEAD energy meters 0..16 */
+    SongVoice song_v[SONG_VOICES];
+    SongTrigger strig[MAX_SONG_TRIG];
+    int strig_n;
 } Game;
 
 /* ---- core API ---- */
@@ -215,5 +295,15 @@ int  game_import_save(Game *g, const void *buf, int len);
 uint32_t game_crc32(const void *data, int len);
 void game_save_done(Game *g, int ok, int manual);
 void game_load_done(Game *g, int ok);
+
+/* ---- v1.1 SONG mode helpers (shared with main.c / preview.c) ---- */
+int  game_song_event_count(void);
+const SongEvent *game_song_event(int idx);   /* NULL if out of range */
+int  game_song_total_frames(void);
+const char *game_song_title(void);
+int  game_song_group(int midi);              /* SONG_GROUP_BASS / MID / LEAD */
+int  game_song_voice_segs(const Game *g, int slot); /* 0..7 meter segments for a slot */
+uint16_t game_midi_freq(int midi);           /* 440*2^((midi-69)/12), clamped 64..8000 Hz */
+void game_midi_name(int midi, char *buf);    /* "C#4" (buf >= 6 bytes) */
 
 #endif /* TREVOR_BEAT_GAME_H */

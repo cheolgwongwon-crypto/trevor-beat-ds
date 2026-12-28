@@ -10,10 +10,13 @@
  *   - hidden GOLD "420 BPM" TURBO easter egg (set BPM to 42 and tap BPM box,
  *     or hold X+Y)
  *   - 282-byte "TRBT" v1 SD save with CRC32
+ *   - v1.1 SONG MODE: "JUMP DASH (FULL MIDI)" plays the user's 2,030-note
+ *     Basic Pitch MIDI transcription on 6 PSG tone voices (song_jump_dash.h)
  */
 #include <stdint.h>
 #include <stddef.h>
 #include "game.h"
+#include "song_jump_dash.h"
 
 /* ============================================================ small utils */
 
@@ -224,6 +227,377 @@ static void preview_cell(Game *g, int track, uint8_t cell)
     if (dur < 4) dur = 4;
     queue_track(g, track, cell, dur);
     g->track_env[track] = 14;
+}
+
+/* ============================================================ SONG MODE (v1.1) */
+
+static const char *const SONG_GROUP_NAMES[3] = { "BASS", "MID", "LEAD" };
+static const char *const MIDI_NOTE_NAMES[12] = {
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
+};
+
+static void on_touch_down(Game *g, int tx, int ty);
+
+int game_song_event_count(void) { return SONG_EVENT_COUNT; }
+int game_song_total_frames(void) { return SONG_TOTAL_FRAMES; }
+const char *game_song_title(void) { return SONG_JUMP_DASH_TITLE; }
+
+const SongEvent *game_song_event(int idx)
+{
+    if (idx < 0 || idx >= SONG_EVENT_COUNT) return NULL;
+    return &song_jump_dash_events[idx];
+}
+
+int game_song_group(int midi)
+{
+    if (midi < 52) return SONG_GROUP_BASS;   /* G1..D#3 */
+    if (midi < 72) return SONG_GROUP_MID;    /* E3..B4   */
+    return SONG_GROUP_LEAD;                  /* C5..D#6  */
+}
+
+/* 440 * 2^((midi-69)/12) using an integer table for A4..G#5 plus octave shifts,
+ * clamped to the DS PSG's safe 64..8000 Hz window. */
+uint16_t game_midi_freq(int midi)
+{
+    static const uint16_t base[12] = {
+        440, 466, 494, 523, 554, 587, 622, 659, 698, 740, 784, 831
+    };
+    int n, oct, idx, f;
+    if (midi < 0) midi = 0;
+    if (midi > 127) midi = 127;
+    n = midi - 69;
+    oct = n / 12;
+    if (n < 0 && (n % 12) != 0) oct--;
+    idx = n - oct * 12;
+    if (idx < 0) idx += 12;
+    if (idx > 11) idx -= 12;
+    f = base[idx];
+    if (oct > 0) {
+        int k;
+        for (k = 0; k < oct && k < 6; k++) f *= 2;
+    } else if (oct < 0) {
+        int sh = -oct;
+        if (sh > 10) sh = 10;
+        f = (f + (1 << (sh - 1))) >> sh;
+    }
+    if (f < 64) f = 64;
+    if (f > 8000) f = 8000;
+    return (uint16_t)f;
+}
+
+void game_midi_name(int midi, char *buf)
+{
+    int idx, oct;
+    if (midi < 0) midi = 0;
+    if (midi > 127) midi = 127;
+    idx = midi % 12;
+    oct = midi / 12 - 1;
+    str_copy(buf, MIDI_NOTE_NAMES[idx]);
+    str_cat_int(buf, oct);
+}
+
+static void format_mmss(char *buf, int frames)
+{
+    int sec, m, s;
+    if (frames < 0) frames = 0;
+    sec = frames / 60;
+    m = sec / 60;
+    s = sec % 60;
+    str_copy(buf, "");
+    if (m < 10) str_cat(buf, "0");
+    str_cat_int(buf, m);
+    str_cat(buf, ":");
+    if (s < 10) str_cat(buf, "0");
+    str_cat_int(buf, s);
+}
+
+static void push_strig(Game *g, int kind, int slot, int midi, int vel, int dur)
+{
+    SongTrigger *tr;
+    if (g->strig_n >= MAX_SONG_TRIG) return;
+    tr = &g->strig[g->strig_n++];
+    tr->kind = (uint8_t)kind;
+    tr->slot = (uint8_t)slot;
+    tr->midi = (uint8_t)midi;
+    tr->vel = (uint8_t)vel;
+    tr->dur = (uint16_t)dur;
+}
+
+static void song_kill_voices(Game *g, int queue_stop)
+{
+    int i;
+    for (i = 0; i < SONG_VOICES; i++) {
+        g->song_v[i].active = 0;
+        g->song_voice_env[i] = 0;
+    }
+    g->song_eq[0] = 0;
+    g->song_eq[1] = 0;
+    g->song_eq[2] = 0;
+    g->song_voices = 0;
+    if (queue_stop) push_strig(g, STRIG_STOP, 0, 0, 0, 0);
+}
+
+/* 6-voice selection: when all six PSG tone channels are busy, choose which
+ * one of the 7 candidates (6 sounding + newcomer) to drop:
+ *   - the lowest pitch is protected as the BASS ANCHOR
+ *   - of the rest, the lowest (midi*2 + vel) score goes = keeping the
+ *     highest & loudest melody notes.
+ * Returns a slot 0..5 to (re)use, or -1 to skip the newcomer. */
+static int song_pick_slot(Game *g, int midi, int vel)
+{
+    int i, free_slot = -1;
+    int mids[SONG_VOICES + 1], vels[SONG_VOICES + 1];
+    int anchor, drop = -1, drop_rank = 0;
+
+    for (i = 0; i < SONG_VOICES; i++) {
+        if (!g->song_v[i].active) {
+            if (free_slot < 0) free_slot = i;
+        }
+        mids[i] = g->song_v[i].midi;
+        vels[i] = g->song_v[i].vel;
+    }
+    if (free_slot >= 0) return free_slot;
+
+    mids[SONG_VOICES] = midi;
+    vels[SONG_VOICES] = vel;
+
+    anchor = SONG_VOICES;
+    for (i = 0; i < SONG_VOICES; i++) {
+        if (mids[i] < mids[anchor] ||
+            (mids[i] == mids[anchor] && vels[i] > vels[anchor]))
+            anchor = i;
+    }
+    for (i = 0; i <= SONG_VOICES; i++) {
+        int rank;
+        if (i == anchor) continue;
+        rank = mids[i] * 2 + vels[i];
+        if (drop < 0 || rank < drop_rank) {
+            drop = i;
+            drop_rank = rank;
+        }
+    }
+    if (drop < 0 || drop == SONG_VOICES) return -1;
+    return drop;
+}
+
+static void song_start_note(Game *g, const SongEvent *ev)
+{
+    int slot = song_pick_slot(g, ev->midi, ev->vel);
+    int dur = ev->dur;
+    SongVoice *v;
+    if (slot < 0) {
+        g->song_notes_dropped++;
+        return;
+    }
+    if (dur < 2) dur = 2;
+    if (dur > 255) dur = 255;
+    if (g->song_pos + dur > SONG_TOTAL_FRAMES) dur = SONG_TOTAL_FRAMES - g->song_pos;
+    if (dur < 1) dur = 1;
+    v = &g->song_v[slot];
+    v->active = 1;
+    v->midi = ev->midi;
+    v->vel = ev->vel;
+    v->start_pos = (uint16_t)g->song_pos;
+    v->end_pos = (uint16_t)(g->song_pos + dur);
+    g->song_notes_fired++;
+    g->song_voice_env[slot] = 16;
+    push_strig(g, STRIG_ON, slot, ev->midi, ev->vel, dur);
+}
+
+static void toggle_song_play(Game *g)
+{
+    if (g->song_playing) {
+        g->song_playing = 0;
+        song_kill_voices(g, 1);
+        set_toast(g, "STOP");
+        queue_sfx(g, SFX_STOP);
+    } else {
+        if (g->song_pos >= SONG_TOTAL_FRAMES) {
+            g->song_pos = 0;
+            g->song_next_ev = 0;
+        }
+        g->song_playing = 1;
+        set_toast(g, "PLAY");
+        queue_sfx(g, SFX_PLAY);
+    }
+}
+
+static void song_restart(Game *g)
+{
+    g->song_pos = 0;
+    g->song_next_ev = 0;
+    song_kill_voices(g, 1);
+    g->song_playing = 1;
+    set_toast(g, "RESTART");
+    queue_sfx(g, SFX_PAT);
+}
+
+static void toggle_song_loop(Game *g)
+{
+    g->song_loop = g->song_loop ? 0 : 1;
+    set_toast(g, g->song_loop ? "LOOP ON" : "LOOP OFF");
+    queue_sfx(g, SFX_CLICK);
+}
+
+static void song_seek(Game *g, int frame)
+{
+    int lo = 0, hi = SONG_EVENT_COUNT;
+    if (frame < 0) frame = 0;
+    if (frame > SONG_TOTAL_FRAMES - 1) frame = SONG_TOTAL_FRAMES - 1;
+    g->song_pos = frame;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if ((int)song_jump_dash_events[mid].frame < frame) lo = mid + 1;
+        else hi = mid;
+    }
+    g->song_next_ev = lo;
+    song_kill_voices(g, 1);
+    set_toast(g, "SEEK");
+    queue_sfx(g, SFX_MOVE);
+}
+
+static void enter_song_mode(Game *g)
+{
+    if (g->playing) {
+        /* the sequencer goes quiet while the full song plays */
+        g->playing = 0;
+        g->step_pos = 0;
+        g->step_acc = 0;
+    }
+    g->bpm_hold_dir = 0;
+    g->bpm_hold_t = 0;
+    g->song_mode = 1;
+    g->song_pos = 0;
+    g->song_next_ev = 0;
+    g->song_playing = 1;
+    g->song_notes_fired = 0;
+    g->song_notes_dropped = 0;
+    song_kill_voices(g, 1);
+    set_toast(g, "FULL SONG!!");
+    queue_sfx(g, SFX_PLAY);
+}
+
+static void exit_song_mode(Game *g)
+{
+    g->song_playing = 0;
+    g->song_mode = 0;
+    g->song_pos = 0;
+    g->song_next_ev = 0;
+    song_kill_voices(g, 1);
+    set_toast(g, "SEQUENCER");
+    queue_sfx(g, SFX_STOP);
+}
+
+static void toggle_song_mode(Game *g)
+{
+    if (g->song_mode) exit_song_mode(g);
+    else enter_song_mode(g);
+}
+
+static void song_update(Game *g)
+{
+    int i;
+    int tgt[3] = { 0, 0, 0 };
+
+    for (i = 0; i < SONG_VOICES; i++)
+        if (g->song_voice_env[i] > 0) g->song_voice_env[i]--;
+    for (i = 0; i < 3; i++)
+        if (g->song_eq[i] > 0) g->song_eq[i]--;
+
+    if (g->song_playing) {
+        g->song_pos++;
+        if (g->song_pos >= SONG_TOTAL_FRAMES) {
+            if (g->song_loop) {
+                g->song_pos = 0;
+                g->song_next_ev = 0;
+                song_kill_voices(g, 1);
+            } else {
+                g->song_pos = SONG_TOTAL_FRAMES;
+                g->song_playing = 0;
+                song_kill_voices(g, 1);
+                set_toast(g, "SONG END");
+                queue_sfx(g, SFX_STOP);
+            }
+        }
+        if (g->song_playing) {
+            /* release the voices whose note has finished */
+            for (i = 0; i < SONG_VOICES; i++) {
+                SongVoice *v = &g->song_v[i];
+                if (v->active && (int)v->end_pos <= g->song_pos) {
+                    v->active = 0;
+                    push_strig(g, STRIG_OFF, i, 0, 0, 0);
+                }
+            }
+            /* fire every note whose onset frame has arrived */
+            while (g->song_next_ev < SONG_EVENT_COUNT &&
+                   (int)song_jump_dash_events[g->song_next_ev].frame <= g->song_pos) {
+                song_start_note(g, &song_jump_dash_events[g->song_next_ev]);
+                g->song_next_ev++;
+            }
+        }
+    }
+
+    /* live meters follow the voices that are actually sounding */
+    g->song_voices = 0;
+    for (i = 0; i < SONG_VOICES; i++) {
+        const SongVoice *v = &g->song_v[i];
+        int grp, e;
+        if (!v->active) continue;
+        g->song_voices++;
+        grp = game_song_group(v->midi);
+        e = 5 + (v->vel / 14);
+        tgt[grp] += e;
+    }
+    for (i = 0; i < 3; i++) {
+        if (tgt[i] > 16) tgt[i] = 16;
+        if (tgt[i] > g->song_eq[i]) g->song_eq[i] = tgt[i];
+    }
+}
+
+static void song_clamp(Game *g)
+{
+    int i;
+    if (g->song_pos < 0) g->song_pos = 0;
+    if (g->song_pos > SONG_TOTAL_FRAMES) g->song_pos = SONG_TOTAL_FRAMES;
+    if (g->song_next_ev < 0 || g->song_next_ev > SONG_EVENT_COUNT) g->song_next_ev = 0;
+    if (g->song_loop < 0 || g->song_loop > 1) g->song_loop = 0;
+    if (g->song_mode < 0 || g->song_mode > 1) g->song_mode = 0;
+    if (g->song_playing < 0 || g->song_playing > 1) g->song_playing = 0;
+    g->song_voices = 0;
+    for (i = 0; i < SONG_VOICES; i++) {
+        if (g->song_v[i].active) g->song_voices++;
+        if (g->song_voice_env[i] < 0) g->song_voice_env[i] = 0;
+        if (g->song_voice_env[i] > 16) g->song_voice_env[i] = 16;
+    }
+    for (i = 0; i < 3; i++) {
+        if (g->song_eq[i] < 0) g->song_eq[i] = 0;
+        if (g->song_eq[i] > 16) g->song_eq[i] = 16;
+    }
+}
+
+static void song_handle_input(Game *g, const GameInput *in)
+{
+    uint16_t kd = in->keys_down;
+    if ((kd & (GK_L | GK_R)) == (GK_L | GK_R)) { toggle_song_mode(g); return; }
+    if (kd & GK_START) toggle_song_play(g);
+    if (in->touch_down) on_touch_down(g, in->tx, in->ty);
+}
+
+int game_song_voice_segs(const Game *g, int slot)
+{
+    const SongVoice *v;
+    int rem, total, lvl;
+    if (slot < 0 || slot >= SONG_VOICES) return 0;
+    v = &g->song_v[slot];
+    if (!v->active) return 0;
+    total = (int)v->end_pos - (int)v->start_pos;
+    rem = (int)v->end_pos - g->song_pos;
+    if (total <= 0) return 7;
+    if (rem < 0) rem = 0;
+    if (rem > total) rem = total;
+    lvl = (rem * 16) / total;
+    if (lvl < 1) lvl = 1;
+    return (lvl * 7 + 15) / 16;   /* active voice always shows at least 1 segment */
 }
 
 static void trigger_step(Game *g, int step)
@@ -455,6 +829,21 @@ static void on_touch_down(Game *g, int tx, int ty)
 {
     int i, t, s;
 
+    /* ---- SONG page (v1.1): its own toolbar, timeline seek and voice strips ---- */
+    if (g->song_mode) {
+        if (in_box(tx, ty, BTN_PLAY_X, BTN_PLAY_Y, BTN_PLAY_W, BTN_PLAY_H)) { toggle_song_play(g); return; }
+        if (in_box(tx, ty, SG_RESTART_X, SG_TOP_Y, SG_RESTART_W, SG_TOP_H)) { song_restart(g); return; }
+        if (in_box(tx, ty, SG_LOOP_X, SG_TOP_Y, SG_LOOP_W, SG_TOP_H)) { toggle_song_loop(g); return; }
+        if (in_box(tx, ty, SG_SOUND_X, SG_TOP_Y, SG_SOUND_W, SG_TOP_H)) { toggle_sound(g); return; }
+        if (in_box(tx, ty, SG_EXIT_X, SG_TOP_Y, SG_EXIT_W, SG_TOP_H)) { exit_song_mode(g); return; }
+        if (in_box(tx, ty, SG_BAR_X, SG_BAR_Y, SG_BAR_W, SG_BAR_H)) {
+            int frame = ((tx - SG_BAR_X) * SONG_TOTAL_FRAMES) / SG_BAR_W;
+            song_seek(g, frame);
+            return;
+        }
+        return;   /* the sequencer grid is locked while the song page is up */
+    }
+
     /* top strip */
     if (in_box(tx, ty, BTN_PLAY_X, BTN_PLAY_Y, BTN_PLAY_W, BTN_PLAY_H)) { toggle_play(g); return; }
     if (in_box(tx, ty, BPM_BOX_X, BTN_PLAY_Y, BPM_BOX_W, BTN_PLAY_H)) { on_bpm_box(g); return; }
@@ -490,6 +879,7 @@ static void on_touch_down(Game *g, int tx, int ty)
     if (in_box(tx, ty, BTN_CLEAR_X, CTRL_Y1, BTN_CLEAR_W, CTRL_H)) { clear_pattern(g); return; }
     if (in_box(tx, ty, BTN_SAVE_X, CTRL_Y1, BTN_SAVE_W, CTRL_H)) { request_save(g); return; }
     if (in_box(tx, ty, BTN_LOAD_X, CTRL_Y1, BTN_LOAD_W, CTRL_H)) { request_load(g); return; }
+    if (in_box(tx, ty, BTN_SONG_X, BTN_SONG_Y, BTN_SONG_W, BTN_SONG_H)) { enter_song_mode(g); return; }
 
     /* control row 2 */
     if (in_box(tx, ty, BTN_WAVE_X, CTRL_Y2, BTN_WAVE_W, CTRL_H)) { cycle_wave(g); return; }
@@ -535,6 +925,7 @@ void game_init(Game *g)
     g->cur_pattern = 0;
     g->cur_track = 0;
     g->cur_step = 0;
+    g->song_loop = 1;          /* SONG mode loops by default */
     apply_preset_data(g, 0);
     g->preset = 0;
 }
@@ -544,12 +935,21 @@ void game_update(Game *g, const GameInput *in)
     int i;
 
     g->trig_n = 0;
+    g->strig_n = 0;
     g->frame++;
 
     if (g->toast_t > 0) g->toast_t--;
     if (g->unlock_flash > 0) g->unlock_flash--;
     for (i = 0; i < NUM_TRACKS; i++) {
         if (g->track_env[i] > 0) g->track_env[i]--;
+    }
+
+    /* ---- SONG page (v1.1): full MIDI transport owns the frame ---- */
+    if (g->song_mode) {
+        song_update(g);
+        song_handle_input(g, in);
+        song_clamp(g);
+        return;
     }
 
     /* frame-accurate beat clock: each frame adds bpm*4, one step = 3600 */
@@ -588,8 +988,13 @@ void game_update(Game *g, const GameInput *in)
         else toggle_accent(g);
     }
     if (in->keys_down & GK_START) toggle_play(g);
-    if (in->keys_down & GK_L) set_pattern(g, g->cur_pattern + NUM_PATTERNS - 1);
-    if (in->keys_down & GK_R) set_pattern(g, g->cur_pattern + 1);
+    if ((in->keys_down & (GK_L | GK_R)) == (GK_L | GK_R)) {
+        /* L+R together = enter the full-MIDI SONG player (v1.1) */
+        enter_song_mode(g);
+    } else {
+        if (in->keys_down & GK_L) set_pattern(g, g->cur_pattern + NUM_PATTERNS - 1);
+        if (in->keys_down & GK_R) set_pattern(g, g->cur_pattern + 1);
+    }
     if (in->keys_down & GK_SELECT) cycle_preset(g);
 
     /* X/Y = BPM -/+ (hold to repeat); X+Y together toggles 420 TURBO */
@@ -611,6 +1016,9 @@ void game_update(Game *g, const GameInput *in)
     if (in->touch_down) on_touch_down(g, in->tx, in->ty);
 
     /* keep every field inside its valid range no matter what happened */
+    if (g->song_pos < 0) g->song_pos = 0;
+    if (g->song_pos > SONG_TOTAL_FRAMES) g->song_pos = SONG_TOTAL_FRAMES;
+    if (g->song_next_ev < 0 || g->song_next_ev > SONG_EVENT_COUNT) g->song_next_ev = 0;
     if (g->bpm < BPM_MIN) g->bpm = BPM_MIN;
     if (g->bpm > BPM_MAX) g->bpm = BPM_MAX;
     if (g->cur_pattern < 0 || g->cur_pattern >= NUM_PATTERNS) g->cur_pattern = 0;
@@ -745,6 +1153,11 @@ int game_import_save(Game *g, const void *buf, int len)
     g->playing = 0;
     g->step_pos = 0;
     g->step_acc = 0;
+    g->song_playing = 0;
+    g->song_mode = 0;
+    g->song_pos = 0;
+    g->song_next_ev = 0;
+    song_kill_voices(g, 1);
     g->save_loaded = 1;
     g->save_dirty = 0;
     g->save_request = 0;
@@ -789,6 +1202,14 @@ static const uint16_t TRACK_HI[4] = {
 };
 static const uint16_t TRACK_DARK[4] = {
     PIX15(17, 7, 4), PIX15(17, 5, 12), PIX15(4, 12, 19), PIX15(4, 15, 12)
+};
+
+/* SONG mode register colours: BASS (blue) / MID (violet) / LEAD (mint) */
+static const uint16_t SONG_REG_BODY[3] = {
+    PIX15(8, 18, 31), PIX15(20, 13, 31), PIX15(9, 28, 22)
+};
+static const uint16_t SONG_REG_HI[3] = {
+    PIX15(22, 30, 31), PIX15(31, 26, 31), PIX15(23, 31, 29)
 };
 
 typedef struct {
@@ -1058,10 +1479,25 @@ static void draw_stick(uint16_t *fb, int x0, int y0, int x1, int y1, uint16_t co
     gfx_fill_circle(fb, x1, y1, 2, tip);
 }
 
+/* true while any transport (sequencer or SONG page) is running */
+static int hero_playing(const Game *g)
+{
+    return g->song_mode ? g->song_playing : g->playing;
+}
+
 static int hero_bob(const Game *g)
 {
     int total, phase, tri;
-    if (!g->playing) return (g->frame / 24) & 1;
+    if (!hero_playing(g)) return (g->frame / 24) & 1;
+    if (g->song_mode) {
+        /* 120 BPM = one beat every 30 frames; the bob height follows the live
+         * voice energy so Trevor bops harder when the 6 voices are busy */
+        int amp = 2 + (g->song_eq[0] + g->song_eq[1] + g->song_eq[2]) / 10;
+        int pos = g->song_pos % 30;
+        if (amp > 6) amp = 6;
+        tri = (pos < 15) ? (pos * 128) / 15 : ((30 - pos) * 128) / 15;
+        return (tri * amp) / 128;
+    }
     total = g->step_pos * STEP_UNITS + g->step_acc;
     phase = total % (STEP_UNITS * 4);
     tri = (phase * 256) / (STEP_UNITS * 4);
@@ -1153,12 +1589,15 @@ static void draw_hero(uint16_t *fb, const Game *g, const TopPal *p)
     mask_ellipse_paint(fb, ox, oy, 66, 51, 4, 2, p->blush);
 
     blink = ((g->frame + 23) % 151) < 5;
-    happy = (g->unlock_flash > 0) || (g->turbo && g->playing && (g->frame % 40) < 6);
-    if (g->turbo && !g->playing) happy = 1;
+    happy = (g->unlock_flash > 0) || (g->turbo && hero_playing(g) && (g->frame % 40) < 6);
+    if (g->song_mode && g->song_playing &&
+        (g->song_eq[0] + g->song_eq[1] + g->song_eq[2]) >= 30 && (g->frame % 44) < 9)
+        happy = 1;
+    if (g->turbo && !hero_playing(g)) happy = 1;
     hero_eye(fb, ox + 38, oy + 43, 5, 9, blink, happy, p->eye, p->white);
     hero_eye(fb, ox + 58, oy + 43, 5, 9, blink, happy, p->eye, p->white);
 
-    open = g->playing;
+    open = hero_playing(g);
     if (open) {
         gfx_fill_ellipse(fb, ox + 48, oy + 55, 4, 3, p->eye);
         gfx_fill_ellipse(fb, ox + 48, oy + 56, 2, 1, p->tongue);
@@ -1178,11 +1617,12 @@ static void draw_hero(uint16_t *fb, const Game *g, const TopPal *p)
     draw_stick(fb, ox + 88, oy + 50, ox + 101, oy + 33, PIX15(30, 28, 20), p->accent_hi);
 
     /* floating music notes while playing */
-    if (g->playing) {
+    if (hero_playing(g)) {
         int i;
+        int speed = (g->song_mode && g->song_voices >= 4) ? 3 : 2;
         for (i = 0; i < 3; i++) {
             int period = 52 + i * 9;
-            int tt = (g->frame * 2 + i * 19) % period;
+            int tt = (g->frame * speed + i * 19) % period;
             int ny = 66 - tt;
             int nx = (i == 0) ? 5 : (i == 1 ? 97 : 106);
             if (ny >= 18 && ny <= 62)
@@ -1223,10 +1663,88 @@ static void draw_toast(uint16_t *fb, const Game *g, const TopPal *p)
     gfx_text_center(fb, 128, y + 7, g->toast, PIX15(2, 4, 7), 1);
 }
 
+/* SONG page right-hand panels: big MM:SS clock, live voice count, title,
+ * BASS/MID/LEAD energy EQ and the full-width song progress bar */
+static void draw_song_top_panels(const Game *g, uint16_t *fb, const TopPal *p)
+{
+    char buf[SBUF_CAP];
+    int i, k, t;
+
+    /* time + live voice count box */
+    gfx_round_rect(fb, 118, 22, 132, 48, 8, p->panel, p->accent_dim);
+    gfx_hline(fb, 124, 243, 24, p->line_hi);
+    gfx_text(fb, 124, 28, "TIME", p->accent, 1);
+    {
+        char tb[12];
+        format_mmss(tb, SONG_TOTAL_FRAMES);
+        str_copy(buf, "TOTAL ");
+        str_cat(buf, tb);
+        gfx_text_right(fb, 244, 28, buf, p->dim, 1);
+    }
+    format_mmss(buf, g->song_pos);
+    gfx_text_shadow(fb, 120, 38, buf, g->turbo ? p->gold_hi : p->text,
+                    g->turbo ? p->accent_dim : p->accent_dark, 3);
+    gfx_text_right(fb, 244, 41, "VOICE", p->dim, 1);
+    str_copy(buf, "");
+    str_cat_int(buf, g->song_voices);
+    str_cat(buf, "/6");
+    gfx_text_right(fb, 244, 50, buf, g->song_playing ? p->accent_hi : p->dim, 2);
+
+    /* song title box */
+    gfx_round_rect(fb, 118, 72, 132, 24, 6, p->panel, p->line_hi);
+    gfx_fill_rect(fb, 122, 78, 2, 12, p->accent);
+    gfx_text(fb, 126, 80, game_song_title(), p->text, 1);
+
+    /* BASS / MID / LEAD voice EQ box */
+    gfx_round_rect(fb, 118, 98, 132, 48, 6, p->panel, p->line_hi);
+    for (i = 0; i < 3; i++) {
+        int colx = 121 + i * 43;
+        int segs = (g->song_eq[i] * 7 + 8) / 16;
+        if (segs > 7) segs = 7;
+        gfx_round_rect(fb, colx + 4, 102, 35, 29, 3, PIX15(1, 2, 5), p->line);
+        for (k = 0; k < 7; k++) {
+            int sx = colx + 10;
+            int sy = 126 - k * 4;
+            uint16_t c;
+            if (k < segs) c = (k == segs - 1) ? SONG_REG_HI[i] : SONG_REG_BODY[i];
+            else c = p->meter_off;
+            gfx_fill_rect(fb, sx, sy, 22, 3, c);
+        }
+        gfx_text_center(fb, colx + 21, 134, SONG_GROUP_NAMES[i], SONG_REG_HI[i], 1);
+    }
+
+    /* full-width live song progress bar (30 s tick marks + playhead) */
+    gfx_round_rect(fb, 4, 147, 248, 21, 6, p->panel, p->line_hi);
+    {
+        int bx = 10, bw = 236, by = 152, bh = 11;
+        int fill = (g->song_pos * bw) / SONG_TOTAL_FRAMES;
+        int hx;
+        gfx_fill_round_rect(fb, bx, by, bw, bh, 4, PIX15(1, 2, 5));
+        if (fill > 0) {
+            int fw = fill < 9 ? 9 : fill;
+            gfx_fill_round_rect(fb, bx, by, fw, bh, 4, p->accent);
+            gfx_hline(fb, bx + 3, bx + fw - 4, by + 1, p->accent_hi);
+        }
+        for (t = 1800; t < SONG_TOTAL_FRAMES; t += 1800) {
+            int mx = bx + (t * bw) / SONG_TOTAL_FRAMES;
+            gfx_vline(fb, mx, by + 2, by + bh - 3, p->accent_dim);
+        }
+        hx = bx + fill;
+        if (hx > bx + bw - 4) hx = bx + bw - 4;
+        gfx_fill_round_rect(fb, hx - 2, by - 3, 6, bh + 6, 2, g->song_playing ? p->white : p->dim);
+        gfx_fill_round_rect(fb, hx - 1, by - 2, 4, bh + 4, 1, g->song_playing ? p->accent_hi : p->white);
+    }
+
+    /* key hints */
+    gfx_text_center(fb, 128, 172, "SONG - 2,030-NOTE FULL MIDI ON 6 VOICES", p->dim, 1);
+    gfx_text_center(fb, 128, 181, "START: PLAY/STOP  L+R: EXIT  TAP SEEK", p->dim, 1);
+}
+
 void game_render_top(const Game *g, uint16_t *fb)
 {
     const TopPal *p = top_pal(g);
     int i, t;
+    int playing_any = hero_playing(g);
 
     gfx_clear(fb, p->bg0);
     gfx_gradient_rect(fb, 0, 0, SCREEN_W, SCREEN_H, p->bg0, p->bg1);
@@ -1248,12 +1766,13 @@ void game_render_top(const Game *g, uint16_t *fb)
     gfx_fill_rect(fb, 5, 11, 9, 2, p->accent);
     gfx_fill_rect(fb, 5, 3, 3, 10, p->accent);
     gfx_text(fb, 19, 4, "TREVOR BEAT DS", p->accent_hi, 1);
-    gfx_text(fb, 106, 4, "v1.0", p->dim, 1);
+    gfx_text(fb, 106, 4, "v1.1", p->dim, 1);
+    if (g->song_mode) gfx_text(fb, 138, 4, "FULL SONG", p->accent_hi, 1);
 
     /* PLAY / STOP status pill */
     gfx_round_rect(fb, 203, 1, 48, 13, 6, p->accent_dark, p->accent_dim);
-    gfx_fill_circle(fb, 211, 7, 3, g->playing ? p->accent_hi : p->coral);
-    gfx_text(fb, 217, 4, g->playing ? "PLAY" : "STOP", g->playing ? p->accent_hi : p->text, 1);
+    gfx_fill_circle(fb, 211, 7, 3, playing_any ? p->accent_hi : p->coral);
+    gfx_text(fb, 217, 4, playing_any ? "PLAY" : "STOP", playing_any ? p->accent_hi : p->text, 1);
 
     /* dance pad glow + shadow under Trevor */
     gfx_fill_ellipse(fb, 58, 141, 38, 6, p->accent_dark);
@@ -1261,6 +1780,12 @@ void game_render_top(const Game *g, uint16_t *fb)
     gfx_hline(fb, 12, 110, 146, p->line_hi);
 
     draw_hero(fb, g, p);
+
+    if (g->song_mode) {
+        draw_song_top_panels(g, fb, p);
+        draw_toast(fb, g, p);
+        return;
+    }
 
     /* BPM / pattern box */
     gfx_round_rect(fb, 118, 22, 132, 48, 8, p->panel, p->accent_dim);
@@ -1355,11 +1880,158 @@ static void label2(uint16_t *fb, int x, int y, const char *label, const char *va
     gfx_text(fb, x, y + 11, value, c_value, 1);
 }
 
+/* SONG page (v1.1): top toolbar + big MM:SS + 64-bin timeline seek + 6 voice strips */
+static void render_bottom_song(const Game *g, uint16_t *fb, const BotPal *p)
+{
+    char buf[SBUF_CAP];
+    int i, k;
+
+    gfx_clear(fb, p->bg);
+
+    /* top toolbar */
+    gfx_fill_rect(fb, 0, 0, SCREEN_W, 23, p->topbar);
+    gfx_hline(fb, 0, SCREEN_W - 1, 23, p->line_hi);
+
+    /* PLAY / STOP */
+    if (g->song_playing) {
+        draw_key(fb, BTN_PLAY_X, BTN_PLAY_Y, BTN_PLAY_W, BTN_PLAY_H,
+                 p->stop_btn, p->stop_border, PIX15(31, 22, 22));
+        gfx_text_center(fb, BTN_PLAY_X + BTN_PLAY_W / 2, BTN_PLAY_Y + 7, "STOP", p->text, 1);
+    } else {
+        draw_key(fb, BTN_PLAY_X, BTN_PLAY_Y, BTN_PLAY_W, BTN_PLAY_H,
+                 p->play_btn, p->play_border, p->accent_hi);
+        gfx_text_center(fb, BTN_PLAY_X + BTN_PLAY_W / 2, BTN_PLAY_Y + 7, "PLAY", p->text, 1);
+    }
+
+    /* RESTART */
+    draw_key(fb, SG_RESTART_X, SG_TOP_Y, SG_RESTART_W, SG_TOP_H, p->wave_btn, p->wave_border, PIX15(26, 20, 44));
+    gfx_text_center(fb, SG_RESTART_X + SG_RESTART_W / 2, SG_TOP_Y + 7, "RESTART", p->text, 1);
+
+    /* LOOP */
+    if (g->song_loop) {
+        draw_key(fb, SG_LOOP_X, SG_TOP_Y, SG_LOOP_W, SG_TOP_H, p->accent, p->accent_hi, p->accent_hi);
+        gfx_text_center(fb, SG_LOOP_X + SG_LOOP_W / 2, SG_TOP_Y + 7, "LOOP ON", p->dark, 1);
+    } else {
+        draw_key(fb, SG_LOOP_X, SG_TOP_Y, SG_LOOP_W, SG_TOP_H, p->btn, p->btn_border, p->btn_hi);
+        gfx_text_center(fb, SG_LOOP_X + SG_LOOP_W / 2, SG_TOP_Y + 7, "LOOP OFF", p->text, 1);
+    }
+
+    /* SOUND */
+    draw_key(fb, SG_SOUND_X, SG_TOP_Y, SG_SOUND_W, SG_TOP_H, p->btn, p->btn_border, p->btn_hi);
+    gfx_text_center(fb, SG_SOUND_X + SG_SOUND_W / 2, SG_TOP_Y + 2, "SOUND", p->dim, 1);
+    gfx_text_center(fb, SG_SOUND_X + SG_SOUND_W / 2, SG_TOP_Y + 10, g->sound_on ? "ON" : "OFF",
+                    g->sound_on ? p->accent_hi : PIX15(31, 10, 10), 1);
+
+    /* EXIT back to the sequencer (patterns untouched) */
+    draw_key(fb, SG_EXIT_X, SG_TOP_Y, SG_EXIT_W, SG_TOP_H, p->stop_btn, p->stop_border, PIX15(31, 22, 22));
+    gfx_text_center(fb, SG_EXIT_X + SG_EXIT_W / 2, SG_TOP_Y + 7, "EXIT", p->text, 1);
+
+    /* now playing panel: big MM:SS / total / percent */
+    gfx_round_rect(fb, 4, 26, 248, 38, 6, p->dark, p->line_hi);
+    gfx_text(fb, 10, 30, "NOW PLAYING", p->dim, 1);
+    gfx_text_right(fb, 246, 30, "2,030 NOTES", p->dim, 1);
+    format_mmss(buf, g->song_pos);
+    gfx_text_shadow(fb, 10, 39, buf, g->turbo ? p->gold_hi : p->text,
+                    g->turbo ? p->accent_dim : p->accent_dark, 3);
+    {
+        char tb[12];
+        format_mmss(tb, SONG_TOTAL_FRAMES);
+        str_copy(buf, "/ ");
+        str_cat(buf, tb);
+        gfx_text(fb, 104, 46, buf, p->dim, 2);
+    }
+    {
+        char pb[8];
+        int pct = (g->song_pos * 100) / SONG_TOTAL_FRAMES;
+        str_copy(pb, "");
+        str_cat_int(pb, pct);
+        str_cat(pb, "%");
+        gfx_text_right(fb, 246, 46, pb, p->accent_hi, 2);
+    }
+
+    /* timeline overview: 64 energy bins, played part lit, tap to seek */
+    gfx_round_rect(fb, 4, 67, 248, 33, 5, p->dark, p->line_hi);
+    {
+        int bx = SG_BAR_X, by = SG_BAR_Y, bw = SG_BAR_W, bh = SG_BAR_H;
+        int base = by + bh;
+        int cx = bx + (g->song_pos * bw) / SONG_TOTAL_FRAMES;
+        gfx_hline(fb, bx, bx + bw - 1, base, p->line_hi);
+        for (i = 0; i < SONG_ENERGY_BINS; i++) {
+            int xa = bx + (i * bw) / SONG_ENERGY_BINS;
+            int xb = bx + ((i + 1) * bw) / SONG_ENERGY_BINS;
+            int w = xb - xa - 1;
+            int h = 1 + (song_jump_dash_energy[i] * (bh - 2)) / 15;
+            int mid;
+            uint16_t c;
+            if (w < 1) w = 1;
+            mid = xa + w / 2;
+            if (mid <= cx) c = (cx - mid <= 8) ? p->white : p->accent;
+            else if (mid - cx <= 8) c = p->accent_dim;
+            else c = p->line_hi;
+            gfx_fill_rect(fb, xa, base - h, w, h, c);
+        }
+        gfx_vline(fb, cx, by, base, g->song_playing ? p->white : p->dim);
+        gfx_fill_rect(fb, cx - 1, by - 1, 3, 3, g->song_playing ? p->white : p->dim);
+    }
+
+    /* 6 live voice strips: note name, velocity and a draining 7-segment bar */
+    for (i = 0; i < SONG_VOICES; i++) {
+        int sx = SG_VOICE_X0 + i * SG_VOICE_STRIDE;
+        int sy = SG_VOICE_Y;
+        const SongVoice *v = &g->song_v[i];
+        int grp = game_song_group(v->midi);
+        int segs = game_song_voice_segs(g, i);
+        uint16_t body = SONG_REG_BODY[grp];
+        uint16_t hi = SONG_REG_HI[grp];
+        uint16_t fill, border;
+
+        if (v->active) {
+            fill = gfx_mix(p->bg, body, 4);
+            border = (g->song_voice_env[i] > 9) ? p->white : hi;
+        } else {
+            fill = p->cell_off;
+            border = p->cell_border;
+            body = p->cell_off;
+            hi = p->cell_border;
+        }
+        gfx_round_rect(fb, sx, sy, SG_VOICE_W, SG_VOICE_H, 5, fill, border);
+
+        str_copy(buf, "V");
+        str_cat_int(buf, i + 1);
+        gfx_text(fb, sx + 4, sy + 4, buf, v->active ? hi : p->dim, 1);
+        if (v->active) {
+            str_copy(buf, "");
+            str_cat_int(buf, v->vel);
+            gfx_text_right(fb, sx + SG_VOICE_W - 4, sy + 4, buf, p->dim, 1);
+            game_midi_name(v->midi, buf);
+            gfx_text_center(fb, sx + SG_VOICE_W / 2, sy + 13, buf, hi, 1);
+        } else {
+            gfx_text_center(fb, sx + SG_VOICE_W / 2, sy + 13, "---", p->dim, 1);
+        }
+        for (k = 0; k < 7; k++) {
+            int y = sy + 24 + (6 - k) * 5;
+            uint16_t c;
+            if (k < segs) c = (k == segs - 1) ? hi : body;
+            else c = p->bg;
+            gfx_fill_round_rect(fb, sx + (SG_VOICE_W - 24) / 2, y, 24, 4, 1, c);
+        }
+    }
+
+    /* hints */
+    gfx_text_center(fb, 128, 166, "TAP THE TIMELINE TO SEEK", p->dim, 1);
+    gfx_text_center(fb, 128, 177, "RESTART / LOOP / SOUND / EXIT", p->dim, 1);
+}
+
 void game_render_bottom(const Game *g, uint16_t *fb)
 {
     const BotPal *p = bot_pal(g);
     int i, t, s;
     int eff = game_effective_bpm(g);
+
+    if (g->song_mode) {
+        render_bottom_song(g, fb, p);
+        return;
+    }
 
     gfx_clear(fb, p->bg);
 
@@ -1480,7 +2152,7 @@ void game_render_bottom(const Game *g, uint16_t *fb)
         }
     }
 
-    /* row 1: preset / clear / save / load */
+    /* row 1: preset / clear / save / load / SONG (v1.1 full MIDI player) */
     draw_key(fb, BTN_PRESET_X, CTRL_Y1, BTN_PRESET_W, CTRL_H, p->btn, p->btn_border, p->btn_hi);
     label2(fb, BTN_PRESET_X + 6, CTRL_Y1, "PRESET", game_preset_name(g->preset), p->dim, p->text);
 
@@ -1492,6 +2164,9 @@ void game_render_bottom(const Game *g, uint16_t *fb)
 
     draw_key(fb, BTN_LOAD_X, CTRL_Y1, BTN_LOAD_W, CTRL_H, p->load_btn, p->load_border, PIX15(20, 30, 46));
     gfx_text_center(fb, BTN_LOAD_X + BTN_LOAD_W / 2, CTRL_Y1 + 7, "LOAD", p->text, 1);
+
+    draw_key(fb, BTN_SONG_X, BTN_SONG_Y, BTN_SONG_W, BTN_SONG_H, p->play_btn, p->play_border, p->accent_hi);
+    gfx_text_center(fb, BTN_SONG_X + BTN_SONG_W / 2, BTN_SONG_Y + 7, "SONG", p->text, 1);
 
     /* row 2: wave / note / sound / 420 */
     draw_key(fb, BTN_WAVE_X, CTRL_Y2, BTN_WAVE_W, CTRL_H, p->wave_btn, p->wave_border, PIX15(26, 20, 44));
