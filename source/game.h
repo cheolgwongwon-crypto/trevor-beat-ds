@@ -75,16 +75,16 @@ typedef struct {
     uint8_t dur;     /* duration hint in frames */
 } BeatTrigger;
 
-/* ---- SONG MODE (v1.1.0): full MIDI performance on the 6 PSG tone channels ---- */
+/* ---- SONG MODE (v1.1.0, v1.1.2 clean 3-voice mix): 6 PSG tone voice slots ---- */
 #define SONG_VOICES    6
 #define MAX_SONG_TRIG  24
 
 /* one converted MIDI note (source/song_jump_dash.h); 5 data bytes -> 6 bytes in ROM */
 typedef struct {
     uint16_t frame;   /* onset frame at 60 fps (round(tick / 16)) */
-    uint8_t  midi;    /* MIDI note number 0..127 (31..87 in this song = G1..D#6) */
+    uint8_t  midi;    /* MIDI note number 0..127 (31..84 in the clean v1.1.2 table = G1..C6) */
     uint8_t  dur;     /* sounding length in frames (>= 2, capped at 255) */
-    uint8_t  vel;     /* MIDI velocity 1..127 */
+    uint8_t  vel;     /* MIDI velocity 1..127 (52..97 after cleaning) */
 } SongEvent;
 
 /* queued song-voice commands for the platform audio layer (main.c):
@@ -266,9 +266,9 @@ typedef struct {
     int song_loop;         /* 1 = wrap at the end (default on) */
     int song_pos;          /* song frame 0..SONG_TOTAL_FRAMES */
     int song_next_ev;      /* next song_jump_dash_events[] index to fire */
-    int song_voices;       /* active voices 0..6 */
-    int song_notes_fired;  /* notes sent to the 6 voices this session */
-    int song_notes_dropped;/* notes skipped when all 6 voices were busy */
+    int song_voices;       /* active voices 0..6 (v1.1.2 clean mix: at most 3) */
+    int song_notes_fired;  /* notes sent to the voices this session */
+    int song_notes_dropped;/* notes skipped when all 6 voices were busy (0 in v1.1.2) */
     int song_voice_env[SONG_VOICES]; /* 0..16 pulse that decays after each note-on */
     int song_eq[3];        /* BASS / MID / LEAD energy meters 0..16 */
     SongVoice song_v[SONG_VOICES];

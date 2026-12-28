@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""midi2c.py - Standard MIDI File -> TREVOR BEAT DS v1.1 SONG mode C header.
+"""midi2c.py - Standard MIDI File -> TREVOR BEAT DS v1.1.2 SONG mode C header.
 
 Pure Python standard library (no mido / numpy needed).
 
     python3 tools/midi2c.py <input.mid> source/song_jump_dash.h
+    python3 tools/midi2c.py --raw <input.mid> source/song_jump_dash.h
 
 What it does
 ------------
@@ -19,11 +20,17 @@ What it does
       dur = max(2, round((end - start) * 60)) frames, capped at 255
         (notes shorter than one 60 fps frame are lifted to a 2-frame blip so
          they stay audible on the PSG; the longest note here is 100 frames).
+* v1.1.2 "Clean Melody Edition" (default): the raw Basic Pitch transcription
+  is a dense MP3 mix, so 2,030 notes include quiet ghost notes, short
+  overtone chirps and inner-chord clutter that bury the melody on the DS
+  PSG.  clean_notes() filters those out and arranges what is left as at most
+  3 clean simultaneous voices (1 LEAD melody + 1 BASS anchor + 0..1 loud MID
+  harmony).  --raw skips this stage and emits the untouched transcription.
 * Builds a 64-bin "energy overview" (average simultaneous voices per bin,
   scaled to 0..15) for the timeline graph in the UI.
-* The runtime (source/game.c) performs the 6-voice polyphony selection with
-  the bass-anchor + highest/loudest-melody policy, so the table keeps all
-  2,030 notes untouched.
+* The runtime (source/game.c) still has 6 PSG tone voice slots; because the
+  cleaned table never has more than 3 notes sounding at once, the 6-voice
+  selection always finds a free slot and no note is ever dropped.
 """
 import hashlib
 import os
@@ -34,6 +41,31 @@ FRAMES_PER_SECOND = 60
 MIN_DUR_FRAMES = 2
 MAX_DUR_FRAMES = 255
 ENERGY_BINS = 64
+
+# ------------------------------------------------- v1.1.2 clean-melody mix
+# Raw Basic Pitch output (2,030 notes) comes from a dense 8-bit hyperpop MP3
+# mix.  On the DS PSG the extra voices just smear the tune, so v1.1.2 keeps
+# only the bright top-line melody, one bass anchor and (when loud) one
+# harmony note.  Thresholds were chosen from the raw histograms:
+#   velocity 22..97 (median ~55)   -> drop vel < 52 (quiet ghost/bleed notes)
+#   duration 7..100 frames         -> drop dur < 12 frames unless vel >= 68
+#   octave/double-octave twins within 2 frames -> drop the quieter one
+#                                     when it is >= 8 vel weaker (overtone)
+#   voice roles: LEAD = highest note >= 55 (G3)
+#                BASS = lowest note <= 51 (D#3)
+#                MID  = one leftover harmony note, only when vel >= 65
+#                       (and below the C5 / midi 72 lead register)
+CLEAN_VEL_MIN = 52
+CLEAN_BLIP_DUR = 12
+CLEAN_BLIP_VEL = 68
+CLEAN_OCTAVE_WINDOW = 2
+CLEAN_OCTAVE_DIFF = 8
+CLEAN_LEAD_MIN = 55
+CLEAN_BASS_MAX = 51
+CLEAN_MID_VEL = 65
+CLEAN_MID_MAX = 71
+CLEAN_POLYPHONY = 3
+CLEAN_ENERGY_SCALE = 5.0   # 3 voices -> 15 (instead of 3.5 for the 6-voice raw table)
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
@@ -182,13 +214,136 @@ def tick_to_frame_fn(division, tempos):
 
 # ----------------------------------------------------------------- conversion
 
-def convert(midi_path):
+def clean_notes(raw_events):
+    """v1.1.2 Clean Melody Edition: filter + arrange the raw Basic Pitch notes
+    into a clean 3-voice mix (1 LEAD + 1 BASS + 0..1 MID).
+
+    raw_events: list of dicts with frame, midi, dur, vel.
+    Returns (kept, report):
+      kept   = sorted list of dicts with frame, midi, dur, vel, role
+               (role is "LEAD", "BASS" or "MID")
+      report = dict with drop / role counters for the header comments
+    """
+    report = {"raw": len(raw_events), "ghost": 0, "blip": 0, "overtone": 0,
+              "clutter": 0, "lead": 0, "bass": 0, "mid": 0}
+
+    # 1. drop quiet ghost / bleed notes
+    evs = []
+    for e in raw_events:
+        if e["vel"] < CLEAN_VEL_MIN:
+            report["ghost"] += 1
+            continue
+        evs.append({"frame": e["frame"], "midi": e["midi"],
+                    "dur": e["dur"], "vel": e["vel"]})
+
+    # 2. drop short stray blips unless they are loud
+    step = []
+    for e in evs:
+        if e["dur"] < CLEAN_BLIP_DUR and e["vel"] < CLEAN_BLIP_VEL:
+            report["blip"] += 1
+            continue
+        step.append(e)
+    evs = step
+
+    # 3. overtone bleed: an octave or double-octave twin starting within a
+    #    couple of frames is the same pitch class; drop the weaker copy
+    n = len(evs)
+    keep = [True] * n
+    for i in range(n):
+        if not keep[i]:
+            continue
+        a = evs[i]
+        for j in range(i + 1, n):
+            b = evs[j]
+            if b["frame"] > a["frame"] + CLEAN_OCTAVE_WINDOW:
+                break
+            if abs(a["midi"] - b["midi"]) not in (12, 24):
+                continue
+            if a["vel"] >= b["vel"]:
+                if a["vel"] - b["vel"] >= CLEAN_OCTAVE_DIFF and keep[j]:
+                    keep[j] = False
+                    report["overtone"] += 1
+            elif b["vel"] - a["vel"] >= CLEAN_OCTAVE_DIFF:
+                keep[i] = False
+                report["overtone"] += 1
+                break
+    evs = [e for e, k in zip(evs, keep) if k]
+    report["after_filters"] = len(evs)
+
+    # 4. arrange the survivors on three monophonic roles.  Each role is one
+    #    sounding note at a time (a new onset cuts the previous note of the
+    #    same role right at the new onset = legato mono synth), so the table
+    #    can never have more than CLEAN_POLYPHONY (3) notes sounding at once.
+    by_frame = {}
+    for e in evs:
+        by_frame.setdefault(e["frame"], []).append(e)
+
+    kept = []
+    active = {"LEAD": None, "BASS": None, "MID": None}
+
+    def flush(role):
+        v = active[role]
+        if v is not None:
+            kept.append(v)
+            active[role] = None
+
+    for f in sorted(by_frame):
+        for role in ("LEAD", "BASS", "MID"):
+            v = active[role]
+            if v is not None and v["end"] <= f:
+                flush(role)
+
+        cand = sorted(by_frame[f], key=lambda e: (-e["vel"], -e["midi"], e["dur"]))
+        hi = [e for e in cand if e["midi"] >= CLEAN_LEAD_MIN]
+        lead = max(hi, key=lambda e: (e["midi"], e["vel"])) if hi else None
+        lo = [e for e in cand if e["midi"] <= CLEAN_BASS_MAX]
+        bass = min(lo, key=lambda e: (e["midi"], -e["vel"])) if lo else None
+        rest = [e for e in cand
+                if e is not lead and e is not bass
+                and e["vel"] >= CLEAN_MID_VEL
+                and CLEAN_BASS_MAX < e["midi"] <= CLEAN_MID_MAX]
+        mid = max(rest, key=lambda e: (e["vel"], e["midi"])) if rest else None
+
+        for role, c in (("LEAD", lead), ("BASS", bass), ("MID", mid)):
+            if c is None:
+                continue
+            cur = active[role]
+            if cur is not None:
+                # the role is still sounding: MID only replaces a softer
+                # harmony note; LEAD / BASS take the new note (a 1-frame
+                # duplicate is ignored so no note gets cut below 2 frames).
+                if role == "MID" and c["vel"] <= cur["vel"]:
+                    continue
+                if f - cur["frame"] < MIN_DUR_FRAMES:
+                    continue
+                cur["dur"] = f - cur["frame"]
+                kept.append(cur)
+            active[role] = {"frame": f, "midi": c["midi"], "dur": c["dur"],
+                            "vel": c["vel"], "role": role,
+                            "end": f + c["dur"]}
+    for role in ("LEAD", "BASS", "MID"):
+        flush(role)
+
+    kept.sort(key=lambda e: (e["frame"], e["midi"], e["dur"], e["vel"]))
+    for e in kept:
+        if e["role"] == "LEAD":
+            report["lead"] += 1
+        elif e["role"] == "BASS":
+            report["bass"] += 1
+        else:
+            report["mid"] += 1
+    report["kept"] = len(kept)
+    report["clutter"] = report["after_filters"] - len(kept)
+    return kept, report
+
+
+def convert(midi_path, clean=True):
     with open(midi_path, "rb") as f:
         data = f.read()
     fmt, division, raw_notes, tempos, info = parse_smf(data)
     tick_to_frame = tick_to_frame_fn(division, tempos)
 
-    events = []
+    raw_events = []
     clamped_short = 0
     for st, en, midi, vel, ch in raw_notes:
         f0 = tick_to_frame(st)
@@ -199,14 +354,30 @@ def convert(midi_path):
             clamped_short += 1
         if dur > MAX_DUR_FRAMES:
             dur = MAX_DUR_FRAMES
-        events.append({
+        raw_events.append({
             "frame": f0, "midi": midi, "dur": dur, "vel": vel,
             "tick": st, "end_tick": en,
         })
-    events.sort(key=lambda e: (e["frame"], e["tick"], e["midi"], e["end_tick"]))
+    raw_events.sort(key=lambda e: (e["frame"], e["tick"], e["midi"], e["end_tick"]))
 
-    last_end_frame = max(tick_to_frame(e["end_tick"]) for e in events)
-    total_frames = last_end_frame + 10  # small tail after the last note-off
+    # the raw transcription sets the song length (02:45 = 9,900 frames); the
+    # cleaned mix keeps that exact total even if its last note ends earlier
+    raw_last_end_frame = max(e["frame"] + e["dur"] for e in raw_events)
+    total_frames = raw_last_end_frame + 10  # small tail after the last note-off
+
+    if clean:
+        events, report = clean_notes(raw_events)
+        last_end_frame = max(e["frame"] + e["dur"] for e in events)
+        if last_end_frame + 10 > total_frames:
+            total_frames = last_end_frame + 10
+        energy_scale = CLEAN_ENERGY_SCALE
+    else:
+        events = raw_events
+        last_end_frame = raw_last_end_frame
+        report = {"raw": len(raw_events), "ghost": 0, "blip": 0, "overtone": 0,
+                  "after_filters": len(raw_events), "clutter": 0,
+                  "lead": 0, "bass": 0, "mid": 0, "kept": len(raw_events)}
+        energy_scale = 3.5
 
     # 64-bin energy overview: average number of sounding voices per bin, 0..15
     energy = [0] * ENERGY_BINS
@@ -225,7 +396,7 @@ def convert(midi_path):
             if hi > lo:
                 acc += hi - lo
         avg = acc / float(z - a)
-        lvl = int(avg * 3.5 + 0.5)
+        lvl = int(avg * energy_scale + 0.5)
         energy[b] = max(0, min(15, lvl))
 
     stats = {
@@ -235,6 +406,9 @@ def convert(midi_path):
         "division": division,
         "tempos": tempos,
         "info": info,
+        "clean": clean,
+        "report": report,
+        "raw_count": len(raw_events),
         "count": len(events),
         "last_end_frame": last_end_frame,
         "total_frames": total_frames,
@@ -269,10 +443,16 @@ def emit_header(events, energy, stats, out_path):
         else:
             run = 1
 
+    rep = stats["report"]
+    clean = stats["clean"]
+
     L = []
     A = L.append
     A("/*")
-    A(" * song_jump_dash.h - TREVOR BEAT DS v1.1.0 SONG mode: full MIDI performance data")
+    if clean:
+        A(" * song_jump_dash.h - TREVOR BEAT DS v1.1.2 SONG mode: CLEAN MELODY edition")
+    else:
+        A(" * song_jump_dash.h - TREVOR BEAT DS v1.1.0 SONG mode: raw MIDI performance data")
     A(" *")
     A(" * !!! GENERATED FILE - do not edit by hand !!!")
     A(" * Regenerate with:  python3 tools/midi2c.py <input.mid> source/song_jump_dash.h")
@@ -283,8 +463,23 @@ def emit_header(events, energy, stats, out_path):
     A(" * Transcription: Spotify Basic Pitch -> Standard MIDI File")
     A(" * SMF         : format %d, %d tracks, ppq = %d, tempo = default 500000 us/qn (120 BPM)"
       % (stats["format"], stats["info"]["tracks"], stats["division"]))
-    A(" * Note events : %d note-on / %d note-off paired FIFO -> %d notes converted"
-      % (stats["info"]["note_on"], stats["info"]["note_off"], c))
+    A(" * Raw notes   : %d note-on / %d note-off paired FIFO -> %d Basic Pitch notes"
+      % (stats["info"]["note_on"], stats["info"]["note_off"], stats["raw_count"]))
+    if clean:
+        A(" * Clean mix   : %d raw -> %d clean notes (v1.1.2 Clean Melody Edition)"
+          % (rep["raw"], rep["kept"]))
+        A(" *               - %d quiet ghost notes dropped (vel < %d)"
+          % (rep["ghost"], CLEAN_VEL_MIN))
+        A(" *               - %d short stray blips dropped (dur < %d frames, vel < %d)"
+          % (rep["blip"], CLEAN_BLIP_DUR, CLEAN_BLIP_VEL))
+        A(" *               - %d octave / double-octave overtone twins dropped"
+          % rep["overtone"])
+        A(" *               - %d inner-voice / duplicate clutter notes dropped"
+          % rep["clutter"])
+        A(" *               - roles: %d LEAD (highest >= %d) + %d BASS (lowest <= %d)"
+          " + %d MID (vel >= %d, midi %d..%d)"
+          % (rep["lead"], CLEAN_LEAD_MIN, rep["bass"], CLEAN_BASS_MAX,
+             rep["mid"], CLEAN_MID_VEL, CLEAN_BASS_MAX + 1, CLEAN_MID_MAX))
     A(" * Pitch range : %d..%d (%s..%s), velocity %d..%d"
       % (stats["min_midi"], stats["max_midi"], note_name(stats["min_midi"]),
          note_name(stats["max_midi"]), stats["min_vel"], stats["max_vel"]))
@@ -295,9 +490,16 @@ def emit_header(events, energy, stats, out_path):
          secs(stats["total_frames"]), mmss(stats["total_frames"])))
     A(" * Durations   : %d notes shorter than 1 frame were lifted to %d frames; max %d frames"
       % (stats["clamped_short"], MIN_DUR_FRAMES, MAX_DUR_FRAMES))
-    A(" * Polyphony   : up to %d clipped note-ons share one rounded frame; the runtime keeps"
-      % max_same_frame)
-    A(" *               6 voices (lowest bass anchor + highest/loudest melody notes).")
+    if clean:
+        A(" * Polyphony   : up to %d clean notes share one onset frame; at most %d notes sound"
+          % (max_same_frame, CLEAN_POLYPHONY))
+        A(" *               at once (1 LEAD melody + 1 BASS anchor + 0..1 MID harmony).")
+        A(" *               The runtime's 6 PSG voice slots always find a free slot, so no")
+        A(" *               clean note is ever dropped.")
+    else:
+        A(" * Polyphony   : up to %d clipped note-ons share one rounded frame; the runtime keeps"
+          % max_same_frame)
+        A(" *               6 voices (lowest bass anchor + highest/loudest melody notes).")
     A(" * Table size  : %d events x sizeof(SongEvent)=6 = %d bytes of const ROM data"
       % (c, c * 6))
     A(" */")
@@ -306,7 +508,14 @@ def emit_header(events, energy, stats, out_path):
     A("")
     A("#include <stdint.h>")
     A("")
-    A("#define SONG_JUMP_DASH_TITLE \"JUMP DASH (FULL MIDI)\"")
+    if clean:
+        A("#define SONG_JUMP_DASH_TITLE \"JUMP DASH (CLEAN)\"")
+        A("#define SONG_RAW_NOTE_COUNT %d" % stats["raw_count"])
+        A("#define SONG_CLEAN_VOICES %d" % CLEAN_POLYPHONY)
+    else:
+        A("#define SONG_JUMP_DASH_TITLE \"JUMP DASH (FULL MIDI)\"")
+        A("#define SONG_RAW_NOTE_COUNT %d" % stats["raw_count"])
+        A("#define SONG_CLEAN_VOICES 6")
     A("#define SONG_EVENT_COUNT %d" % c)
     A("#define SONG_LAST_NOTE_END_FRAME %d" % stats["last_end_frame"])
     A("#define SONG_TOTAL_FRAMES %d" % stats["total_frames"])
@@ -335,12 +544,23 @@ def emit_header(events, energy, stats, out_path):
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.stderr.write("usage: %s <input.mid> <output.h>\n" % sys.argv[0])
+    args = sys.argv[1:]
+    clean = True
+    if args and args[0] == "--raw":
+        clean = False
+        args = args[1:]
+    if len(args) != 2:
+        sys.stderr.write("usage: %s [--raw] <input.mid> <output.h>\n" % sys.argv[0])
         return 2
-    events, energy, stats = convert(sys.argv[1])
-    max_same_frame = emit_header(events, energy, stats, sys.argv[2])
-    print("midi2c: %s -> %s" % (sys.argv[1], sys.argv[2]))
+    events, energy, stats = convert(args[0], clean=clean)
+    max_same_frame = emit_header(events, energy, stats, args[1])
+    rep = stats["report"]
+    print("midi2c: %s -> %s" % (args[0], args[1]))
+    if clean:
+        print("  clean mix       : %d raw -> %d clean notes (ghost %d, blip %d, overtone %d, clutter %d)"
+              % (rep["raw"], rep["kept"], rep["ghost"], rep["blip"], rep["overtone"], rep["clutter"]))
+        print("  roles           : %d LEAD + %d BASS + %d MID (max %d simultaneous)"
+              % (rep["lead"], rep["bass"], rep["mid"], CLEAN_POLYPHONY))
     print("  notes converted : %d (note-on %d, note-off %d, unmatched %d)"
           % (stats["count"], stats["info"]["note_on"], stats["info"]["note_off"], stats["info"]["unmatched"]))
     print("  pitch range     : %d..%d (%s..%s)  vel %d..%d"

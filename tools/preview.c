@@ -355,7 +355,7 @@ static void run_shots(void)
     step(&g, 0, 0, 0, 0, 0, 0);
     shot(&g, "pattern_switch_toast");
 
-    /* ---------- 13: v1.1 SONG mode: 6 voices firing together (0:02) ---------- */
+    /* ---------- 13: v1.1.2 SONG mode: clean 3 voices firing together (0:02) ---------- */
     game_init(&g);
     g.save_available = 1;
     touch_down(&g, BTN_SONG_X + BTN_SONG_W / 2, BTN_SONG_Y + BTN_SONG_H / 2);
@@ -365,7 +365,7 @@ static void run_shots(void)
         while (g.song_pos < 142 && guard++ < 1000) step(&g, 0, 0, 0, 0, 0, 0);
     }
     g.toast_t = 0;
-    shot(&g, "song_mode_6_voices");
+    shot(&g, "song_mode_clean_voices");
 
     /* ---------- 14: SONG mode halfway through (01:22 / 02:45) ---------- */
     game_init(&g);
@@ -985,7 +985,7 @@ static void run_checks(void)
               "failed import leaves the live state untouched");
     }
 
-    /* ---------------- 11. SONG MODE (v1.1): MIDI table + 6-voice player ---------------- */
+    /* ---------------- 11. SONG MODE (v1.1.2): clean MIDI table + 3-voice player ---------------- */
     {
         const SongEvent *e0, *e1, *elast;
         int n = game_song_event_count();
@@ -993,22 +993,24 @@ static void run_checks(void)
         int max_midi = 0, min_midi = 127, sum_dur = 0, bad = 0, max_same = 0, run = 0;
         int i2, prev_frame = -1;
 
-        check(n == 2030, "SONG table holds all 2,030 converted Basic Pitch notes");
+        check(n == 887, "Clean Melody v1.1.2 table holds 887 clean notes (2,030 raw -> 887)");
+        check(n >= 500 && n <= 900 && n <= 2030,
+              "clean note count is inside the 500..900 target and below the 2,030 raw notes");
         check(total == 9900 && total == 165 * 60,
-              "SONG length is 9,900 frames = 165.00 s = 02:45 (last note-off frame 9890 + 10 tail)");
-        check(strcmp(game_song_title(), "JUMP DASH (FULL MIDI)") == 0,
-              "SONG title is JUMP DASH (FULL MIDI)");
+              "SONG length is still 9,900 frames = 165.00 s = 02:45 (last note-off frame 9890 + 10 tail)");
+        check(strcmp(game_song_title(), "JUMP DASH (CLEAN)") == 0,
+              "SONG title is JUMP DASH (CLEAN)");
         check(game_song_event(-1) == NULL && game_song_event(n) == NULL,
               "song event accessor bounds are guarded");
         e0 = game_song_event(0);
         e1 = game_song_event(1);
         elast = game_song_event(n - 1);
         check(e0 && e0->frame == 11 && e0->midi == 77 && e0->dur == 18 && e0->vel == 73,
-              "first MIDI note: frame 11 (tick 178 / 16), F5 (77), 18 frames, velocity 73");
-        check(e1 && e1->frame == 29 && e1->midi == 77 && e1->dur == 11 && e1->vel == 60,
-              "second MIDI note: frame 29, F5, 11 frames, velocity 60");
-        check(elast && elast->frame == 9878 && elast->midi == 64 && elast->dur == 9 && elast->vel == 49,
-              "last MIDI note: frame 9878, E4 (64), 9 frames, velocity 49");
+              "first clean note: frame 11 (tick 178 / 16), F5 (77), 18 frames, velocity 73");
+        check(e1 && e1->frame == 41 && e1->midi == 65 && e1->dur == 15 && e1->vel == 57,
+              "second clean note: frame 41, F4 (65), 15 frames, velocity 57 (weak frame-29 blip dropped)");
+        check(elast && elast->frame == 9876 && elast->midi == 60 && elast->dur == 14 && elast->vel == 59,
+              "last clean note: frame 9876, C4 (60), 14 frames, velocity 59");
         for (i2 = 0; i2 < n; i2++) {
             const SongEvent *e = game_song_event(i2);
             if (!e) { bad = 1; break; }
@@ -1020,15 +1022,16 @@ static void run_checks(void)
             if (e->midi > max_midi) max_midi = e->midi;
             if (e->dur < 2) bad = 1;                  /* uint8: top is 255 by type */
             if (e->vel < 1 || e->vel > 127) bad = 1;
+            if (e->vel < 52) bad = 1;                  /* quiet ghost notes filtered out */
             if ((int)e->frame + (int)e->dur > total) bad = 1;
             sum_dur += e->dur;
         }
-        check(bad == 0, "every song event is sorted by frame with dur 2..255, vel 1..127 and ends before 9,900");
-        check(min_midi == 31 && max_midi == 87, "pitch range is 31..87 (G1..D#6) exactly as in the MIDI file");
-        check(max_same == 7, "max clipped note-ons sharing one 60 fps frame is 7");
-        check(sum_dur == 26895, "total sounding time is 26,895 frames (avg 13.25 frames per note)");
-        check(game_song_event(9)->frame == 129 && game_song_event(14)->frame == 135,
-              "event indices line up: index 9 = frame 129, index 14 = frame 135");
+        check(bad == 0, "every clean event is sorted by frame with dur>=2, vel 52..127 and ends before 9,900");
+        check(min_midi == 31 && max_midi == 84, "pitch range is 31..84 (G1..C6) after cleaning (raw went on to D#6 87)");
+        check(max_same == 3, "max clean note-ons sharing one 60 fps frame is 3 (clean 3-voice cap)");
+        check(sum_dur == 11753, "total sounding time is 11,753 frames (avg 13.25 frames per note)");
+        check(game_song_event(9)->frame == 162 && game_song_event(14)->frame == 188,
+              "event indices line up: index 9 = frame 162, index 14 = frame 188");
 
         /* MIDI -> Hz */
         check(game_midi_freq(69) == 440 && game_midi_freq(81) == 880 && game_midi_freq(60) == 262 &&
@@ -1106,22 +1109,27 @@ static void run_checks(void)
             check(g.song_pos == 20 && game_song_voice_segs(&g, 0) == 4,
                   "voice strip drains as the note sounds (frame 20 -> 4/7 segments)");
             while (g.song_pos < 128) step(&g, 0, 0, 0, 0, 0, 0);
-            step(&g, 0, 0, 0, 0, 0, 0);         /* frame 129: five note-ons at once */
-            check(g.song_pos == 129 && g.song_voices == 5 && g.song_notes_fired == 14,
-                  "frame 129 fires 5 simultaneous notes -> 5 voices (14 notes fired so far)");
-            check(strig_count(&g, STRIG_ON) == 5, "frame 129 queues 5 STRIG_ON commands for the PSG layer");
-            {
-                int ok = 1;
-                for (i2 = 0; i2 < 5; i2++) {
-                    const SongEvent *e = game_song_event(9 + i2);
-                    if (!voice_has_midi(&g, e->midi)) ok = 0;
-                }
-                check(ok, "all five notes of frame 129 (53, 58, 70, 72, 77) sound on separate slots");
-            }
+            step(&g, 0, 0, 0, 0, 0, 0);         /* frame 129: clean LEAD note F5 */
+            check(g.song_pos == 129 && g.song_voices == 1 && g.song_notes_fired == 6 &&
+                  voice_has_midi(&g, 77),
+                  "frame 129 fires 1 clean LEAD note (F5 77, vel 57) -> 1 voice (6 notes fired so far)");
+            check(strig_count(&g, STRIG_ON) == 1, "frame 129 queues 1 STRIG_ON command for the PSG layer");
             while (g.song_pos < 135) step(&g, 0, 0, 0, 0, 0, 0);
-            check(g.song_pos == 135 && g.song_voices == 6 && g.song_notes_fired == 15 &&
-                  voice_has_midi(&g, 46) && voice_has_midi(&g, 53) && voice_has_midi(&g, 77),
-                  "frame 135 adds bass G2 (46): all 6 PSG tone voices are now sounding");
+            check(g.song_pos == 135 && g.song_voices == 2 && g.song_notes_fired == 7 &&
+                  voice_has_midi(&g, 46) && voice_has_midi(&g, 77),
+                  "frame 135 adds the BASS anchor A#2 (46): 2 clean voices (LEAD + BASS)");
+            while (g.song_pos < 142) step(&g, 0, 0, 0, 0, 0, 0);
+            check(g.song_pos == 142 && g.song_voices == 3 && g.song_notes_fired == 9 &&
+                  voice_has_midi(&g, 46) && voice_has_midi(&g, 65) && voice_has_midi(&g, 69),
+                  "frame 142 fires F4 (65) + A4 (69) at once -> 3 clean voices (BASS 46 + MID 65 + melody 69)");
+            check(strig_count(&g, STRIG_ON) == 2, "frame 142 queues 2 STRIG_ON commands (the 3-voice cap holds)");
+            check(game_song_voice_segs(&g, 3) == 0 && game_song_voice_segs(&g, 4) == 0 &&
+                  game_song_voice_segs(&g, 5) == 0,
+                  "voice strips V4..V6 stay idle: no muddy 6-voice chord anymore");
+            while (g.song_pos < 351) step(&g, 0, 0, 0, 0, 0, 0);
+            check(g.song_pos == 351 && g.song_voices == 3 &&
+                  voice_has_midi(&g, 50) && voice_has_midi(&g, 69) && voice_has_midi(&g, 84),
+                  "frame 351 sounds BASS D3 (50) + MID A4 (69) + LEAD C6 (84): all 3 clean voices");
             check(g.song_eq[SONG_GROUP_BASS] > 0 && g.song_eq[SONG_GROUP_MID] > 0 &&
                   g.song_eq[SONG_GROUP_LEAD] > 0,
                   "all three register meters (BASS / MID / LEAD) are lit by the live voices");
@@ -1180,10 +1188,10 @@ static void run_checks(void)
                   "loading a v1 save during SONG mode exits SONG mode and loads cleanly");
         }
 
-        /* ---- full song pass with loop OFF: 2025 fired, 5 dropped, max 6 voices ---- */
+        /* ---- full song pass with loop OFF: 887 fired, 0 dropped, max 3 voices ---- */
         {
             int f, on_cnt = 0, stop_cnt = 0, max_voices = 0, bad_slot = 0, bad_range = 0;
-            int ended_at = -1, saw135 = 0, saw1332 = 0, eq_all3 = 0, bad_pos = 0;
+            int ended_at = -1, saw142 = 0, saw351 = 0, eq_all3 = 0, bad_pos = 0;
 
             game_init(&g);
             g.save_available = 1;
@@ -1206,28 +1214,24 @@ static void run_checks(void)
                     if (tr->kind == STRIG_ON) {
                         on_cnt++;
                         if (tr->slot >= SONG_VOICES) bad_slot = 1;
-                        if (tr->midi < 31 || tr->midi > 87 || tr->dur < 2) bad_range = 1;
+                        if (tr->midi < 31 || tr->midi > 84 || tr->dur < 2) bad_range = 1;
                     } else if (tr->kind == STRIG_STOP) stop_cnt++;
                 }
                 if (g.song_voices > max_voices) max_voices = g.song_voices;
-                if (g.song_pos == 135 && g.song_voices == 6 && g.song_notes_fired == 15) saw135 = 1;
-                if (g.song_pos == 1332 && g.song_notes_dropped == 1) {
-                    /* 7 candidates for 6 voices: 48 (bass anchor) and 84 (highest lead)
-                     * are kept, newcomer 60 (score 171, the lowest) is skipped */
-                    if (g.song_voices == 6 && voice_has_midi(&g, 48) && voice_has_midi(&g, 84) &&
-                        !voice_has_midi(&g, 60)) saw1332 = 1;
-                }
+                if (g.song_pos == 142 && g.song_voices == 3 && g.song_notes_fired == 9) saw142 = 1;
+                if (g.song_pos == 351 && g.song_voices == 3 &&
+                    voice_has_midi(&g, 50) && voice_has_midi(&g, 69) && voice_has_midi(&g, 84)) saw351 = 1;
                 if (g.song_eq[0] > 0 && g.song_eq[1] > 0 && g.song_eq[2] > 0) eq_all3 = 1;
                 if (g.song_playing && (g.song_pos < 0 || g.song_pos >= total)) bad_pos = 1;
                 if (g.song_playing == 0 && ended_at < 0) ended_at = f;
             }
             printf("  SONG full pass: on=%d stop=%d max_voices=%d fired=%d dropped=%d ended_at=%d\n",
                    on_cnt, stop_cnt, max_voices, g.song_notes_fired, g.song_notes_dropped, ended_at);
-            check(saw135, "full pass: frame 135 reaches 6 sounding voices with 15 notes fired");
-            check(saw1332, "full pass: 6-voice saturation at frame 1332 keeps bass anchor 48 + lead 84, drops newcomer 60");
+            check(saw142, "full pass: frame 142 reaches 3 clean voices with 9 notes fired");
+            check(saw351, "full pass: frame 351 sounds BASS 50 + MID 69 + LEAD 84 (all 3 meters lit)");
             check(eq_all3, "full pass: BASS, MID and LEAD meters are all lit at some point");
-            check(bad_slot == 0 && bad_range == 0, "full pass: every STRIG_ON has slot 0..5, midi 31..87, dur 2..255");
-            check(max_voices == 6 && bad_pos == 0, "full pass: at most 6 voices and song_pos always inside 0..9899 while playing");
+            check(bad_slot == 0 && bad_range == 0, "full pass: every STRIG_ON has slot 0..5, midi 31..84, dur 2..255");
+            check(max_voices == 3 && bad_pos == 0, "full pass: at most 3 voices sound at once (clean melody cap) and song_pos stays inside 0..9899");
             check(g.song_playing == 0 && g.song_pos == total && ended_at > 9800 &&
                   g.song_next_ev == n && g.song_voices == 0 && stop_cnt >= 1,
                   "loop OFF: song stops exactly at frame 9,900 with all events consumed and a STRIG_STOP queued");
@@ -1239,9 +1243,9 @@ static void run_checks(void)
                 check(any == 0 && g.song_eq[0] == 0 && g.song_eq[1] == 0 && g.song_eq[2] == 0,
                       "clean stop: every voice slot and EQ meter is cleared");
             }
-            check(g.song_notes_fired == 2025 && g.song_notes_dropped == 5 &&
-                  g.song_notes_fired + g.song_notes_dropped == 2030 && on_cnt == 2025,
-                  "all 2,030 notes are accounted for: 2,025 fired on 6 voices + 5 dropped");
+            check(g.song_notes_fired == 887 && g.song_notes_dropped == 0 &&
+                  g.song_notes_fired + g.song_notes_dropped == n && on_cnt == 887,
+                  "all 887 clean notes are accounted for: 887 fired on the 3 clean voices + 0 dropped");
             touch_down(&g, BTN_PLAY_X + BTN_PLAY_W / 2, BTN_PLAY_Y + BTN_PLAY_H / 2);
             check(g.song_playing == 1 && g.song_pos == 0 && g.song_next_ev == 0 &&
                   strcmp(g.toast, "PLAY") == 0,
@@ -1271,10 +1275,14 @@ static void run_checks(void)
                     prev_pos = g.song_pos;
                 }
                 check(wrapped && saw_stop && g.song_playing == 1 && g.song_pos < 60 &&
-                      g.song_next_ev > 0 && g.song_voices >= 1,
-                      "loop ON: wraps from 9,899 to 0, queues STRIG_STOP and keeps playing (note 1 re-fires)");
+                      g.song_pos == 37 && g.song_next_ev == 1 && g.song_voices == 0,
+                      "loop ON: wraps from 9,899 to 0, queues STRIG_STOP and keeps playing (frame 37 is the clean breath after F5)");
                 check(g.song_pos == (exp + 1 + 120) - total,
                       "wrap position is exact: (seek + frames elapsed) mod 9,900");
+                idle(&g, 4);
+                check(g.song_pos == 41 && g.song_voices == 1 && voice_has_midi(&g, 65) &&
+                      g.song_next_ev == 2,
+                      "loop ON: after the wrap the cleaned melody restarts cleanly at frame 41 (F4 65 fires again)");
             }
         }
 
@@ -1283,13 +1291,13 @@ static void run_checks(void)
             game_init(&g);
             g.save_available = 1;
             key(&g, GK_L | GK_R);
-            idle(&g, 36);
-            check(g.song_pos == 36 && g.song_playing == 1 && g.song_voices == 1,
-                  "song plays frame by frame: 36 frames -> song_pos 36 with 1 sounding voice");
+            idle(&g, 20);
+            check(g.song_pos == 20 && g.song_playing == 1 && g.song_voices == 1,
+                  "song plays frame by frame: 20 frames -> song_pos 20 with 1 sounding voice (F5, frames 11..28)");
             key(&g, GK_START);
-            check(g.song_playing == 0 && g.song_pos == 37 && g.song_voices == 0 &&
+            check(g.song_playing == 0 && g.song_pos == 21 && g.song_voices == 0 &&
                   strcmp(g.toast, "STOP") == 0 && strig_has(&g, STRIG_STOP, -1, -1),
-                  "START in SONG mode stops (STOP toast): voices cleared, STRIG_STOP queued, pos kept at 37");
+                  "START in SONG mode stops (STOP toast): voices cleared, STRIG_STOP queued, pos kept at 21");
             {
                 int any = 0;
                 for (i2 = 0; i2 < SONG_VOICES; i2++) if (g.song_v[i2].active) any = 1;
@@ -1297,10 +1305,10 @@ static void run_checks(void)
                       "clean stop: every voice slot and EQ meter is zeroed");
             }
             key(&g, GK_START);
-            check(g.song_playing == 1 && g.song_pos == 37 && strcmp(g.toast, "PLAY") == 0,
-                  "START again resumes from frame 37");
+            check(g.song_playing == 1 && g.song_pos == 21 && strcmp(g.toast, "PLAY") == 0,
+                  "START again resumes from frame 21");
             idle(&g, 5);
-            check(g.song_pos == 42, "resumed song advances frame-accurately (37 -> 42)");
+            check(g.song_pos == 26, "resumed song advances frame-accurately (21 -> 26)");
             touch_down(&g, SG_RESTART_X + SG_RESTART_W / 2, SG_TOP_Y + SG_TOP_H / 2);
             check(g.song_pos == 0 && g.song_next_ev == 0 && g.song_playing == 1 &&
                   strcmp(g.toast, "RESTART") == 0 && strig_has(&g, STRIG_STOP, -1, -1),
@@ -1338,7 +1346,7 @@ static void run_checks(void)
     render_check(&g);
     printf("check ok: 420 TURBO gold render is opaque and colourful on both screens\n");
 
-    /* v1.1 SONG page render: stopped, playing with 6 voices, and in gold turbo */
+    /* v1.1.2 SONG page render: stopped, playing with 3 clean voices, and in gold turbo */
     game_init(&g);
     key(&g, GK_L | GK_R);
     render_check(&g);
@@ -1347,7 +1355,7 @@ static void run_checks(void)
         while (g.song_pos < 142 && guard++ < 400) step(&g, 0, 0, 0, 0, 0, 0);
     }
     render_check(&g);
-    printf("check ok: SONG page render (6 active voices) is opaque and colourful on both screens\n");
+    printf("check ok: SONG page render (3 active clean voices) is opaque and colourful on both screens\n");
     key(&g, GK_START);
     render_check(&g);
     printf("check ok: SONG page paused render is opaque and colourful on both screens\n");

@@ -10,8 +10,9 @@
  *   - hidden GOLD "420 BPM" TURBO easter egg (set BPM to 42 and tap BPM box,
  *     or hold X+Y)
  *   - 282-byte "TRBT" v1 SD save with CRC32
- *   - v1.1 SONG MODE: "JUMP DASH (FULL MIDI)" plays the user's 2,030-note
- *     Basic Pitch MIDI transcription on 6 PSG tone voices (song_jump_dash.h)
+ *   - v1.1 SONG MODE: "JUMP DASH (CLEAN)" plays the user's song as a clean
+ *     3-voice mix (887 notes, v1.1.2 Clean Melody Edition) on the 6 PSG tone
+ *     voice slots (song_jump_dash.h): 1 LEAD melody + 1 BASS anchor + 0..1 MID
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -337,11 +338,13 @@ static void song_kill_voices(Game *g, int queue_stop)
     if (queue_stop) push_strig(g, STRIG_STOP, 0, 0, 0, 0);
 }
 
-/* 6-voice selection: when all six PSG tone channels are busy, choose which
- * one of the 7 candidates (6 sounding + newcomer) to drop:
- *   - the lowest pitch is protected as the BASS ANCHOR
- *   - of the rest, the lowest (midi*2 + vel) score goes = keeping the
- *     highest & loudest melody notes.
+/* SONG voice selection.  v1.1.2 "Clean Melody Edition": the generated table
+ * is already arranged as at most 3 simultaneous voices (LEAD melody + BASS
+ * anchor + optional loud MID harmony), so with 6 PSG tone slots there is
+ * always a free slot and this 6-voice policy is only a safety net:
+ *   - if all six channels are busy, the lowest pitch stays as BASS ANCHOR
+ *   - of the rest the lowest (midi*2 + vel) score is dropped first
+ *     (= highest & loudest melody notes kept).
  * Returns a slot 0..5 to (re)use, or -1 to skip the newcomer. */
 static int song_pick_slot(Game *g, int midi, int vel)
 {
@@ -1491,7 +1494,7 @@ static int hero_bob(const Game *g)
     if (!hero_playing(g)) return (g->frame / 24) & 1;
     if (g->song_mode) {
         /* 120 BPM = one beat every 30 frames; the bob height follows the live
-         * voice energy so Trevor bops harder when the 6 voices are busy */
+         * voice energy so Trevor bops harder when the voices are busy */
         int amp = 2 + (g->song_eq[0] + g->song_eq[1] + g->song_eq[2]) / 10;
         int pos = g->song_pos % 30;
         if (amp > 6) amp = 6;
@@ -1735,8 +1738,11 @@ static void draw_song_top_panels(const Game *g, uint16_t *fb, const TopPal *p)
         gfx_fill_round_rect(fb, hx - 1, by - 2, 4, bh + 4, 1, g->song_playing ? p->accent_hi : p->white);
     }
 
-    /* key hints */
-    gfx_text_center(fb, 128, 172, "SONG - 2,030-NOTE FULL MIDI ON 6 VOICES", p->dim, 1);
+    /* key hints (count comes from the generated clean table) */
+    str_copy(buf, "CLEAN MELODY - ");
+    str_cat_int(buf, SONG_EVENT_COUNT);
+    str_cat(buf, " NOTES, 3 VOICES");
+    gfx_text_center(fb, 128, 172, buf, p->dim, 1);
     gfx_text_center(fb, 128, 181, "START: PLAY/STOP  L+R: EXIT  TAP SEEK", p->dim, 1);
 }
 
@@ -1766,7 +1772,7 @@ void game_render_top(const Game *g, uint16_t *fb)
     gfx_fill_rect(fb, 5, 11, 9, 2, p->accent);
     gfx_fill_rect(fb, 5, 3, 3, 10, p->accent);
     gfx_text(fb, 19, 4, "TREVOR BEAT DS", p->accent_hi, 1);
-    gfx_text(fb, 106, 4, "v1.1.1", p->dim, 1);
+    gfx_text(fb, 106, 4, "v1.1.2", p->dim, 1);
     if (g->song_mode) gfx_text(fb, 146, 4, "FULL SONG", p->accent_hi, 1);
 
     /* PLAY / STOP status pill */
@@ -1929,7 +1935,10 @@ static void render_bottom_song(const Game *g, uint16_t *fb, const BotPal *p)
     /* now playing panel: big MM:SS / total / percent */
     gfx_round_rect(fb, 4, 26, 248, 38, 6, p->dark, p->line_hi);
     gfx_text(fb, 10, 30, "NOW PLAYING", p->dim, 1);
-    gfx_text_right(fb, 246, 30, "2,030 NOTES", p->dim, 1);
+    str_copy(buf, "");
+    str_cat_int(buf, SONG_EVENT_COUNT);
+    str_cat(buf, " NOTES");
+    gfx_text_right(fb, 246, 30, buf, p->dim, 1);
     format_mmss(buf, g->song_pos);
     gfx_text_shadow(fb, 10, 39, buf, g->turbo ? p->gold_hi : p->text,
                     g->turbo ? p->accent_dim : p->accent_dark, 3);

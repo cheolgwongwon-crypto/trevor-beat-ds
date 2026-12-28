@@ -11,7 +11,9 @@
  *    2 noise channels allocated through soundPlayPSG / soundPlayNoise).
  *    v1.1 SONG MODE maps its 6 logical voices directly onto the 6 PSG tone
  *    channels 8..13 (soundPlayPSG + soundSetFreq / soundKill), using the
- *    exact MIDI frequency game_midi_freq() from game.c.
+ *    exact MIDI frequency game_midi_freq() from game.c.  v1.1.2 plays the
+ *    clean 3-voice mix (LEAD + BASS + optional MID): LEAD is lifted and BASS
+ *    is tucked under it so the main melody is heard front and centre.
  *  - libnds v2 / calico owns hardware timers 2 and 3 for its tick scheduler,
  *    so this code never touches TIMER_DATA/TIMER_CR or any hardware timer.
  *    v1.1.1: the main loop reads calico's own 64-bit tick counter
@@ -324,8 +326,15 @@ static void handle_song_trigger(const Game *g, const SongTrigger *tr)
     if (dur < 2) dur = 2;
     if (dur > 255) dur = 255;
     f = game_midi_freq(tr->midi);
-    vol = (u8)(46 + (tr->vel >> 1));            /* vel 22..97 -> 57..94 */
-    if (tr->midi >= 72) vol = (u8)(vol + 6);    /* 12% duty is quieter: lift lead */
+    /* v1.1.2 clean-mix balance (vel 52..97 -> 72..94):
+     *   LEAD (melody register) is lifted and the 50% duty BASS anchor is
+     *   tucked underneath, so the main melody is heard front and centre
+     *   instead of drowning in a wall of chord voices. */
+    vol = (u8)(46 + (tr->vel >> 1));            /* base 72..94 */
+    if (tr->midi < 52) vol = (u8)(vol - 12);          /* BASS 50% duty: 60..82 */
+    else if (tr->midi >= 72) vol = (u8)(vol + 16);    /* 12% duty lead: 88..110 */
+    else if (tr->midi >= 64) vol = (u8)(vol + 12);    /* C4..B4 melody: 84..106 */
+    else vol = (u8)(vol + 6);                         /* low melody / MID: 78..100 */
     if (vol > 122) vol = 122;
 
     ch = alloc_psg(song_duty_for(tr->midi), f, vol, dur, f);
