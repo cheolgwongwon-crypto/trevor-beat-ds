@@ -1018,7 +1018,7 @@ static void run_checks(void)
             prev_frame = (int)e->frame;
             if (e->midi < min_midi) min_midi = e->midi;
             if (e->midi > max_midi) max_midi = e->midi;
-            if (e->dur < 2 || e->dur > 255) bad = 1;
+            if (e->dur < 2) bad = 1;                  /* uint8: top is 255 by type */
             if (e->vel < 1 || e->vel > 127) bad = 1;
             if ((int)e->frame + (int)e->dur > total) bad = 1;
             sum_dur += e->dur;
@@ -1206,7 +1206,7 @@ static void run_checks(void)
                     if (tr->kind == STRIG_ON) {
                         on_cnt++;
                         if (tr->slot >= SONG_VOICES) bad_slot = 1;
-                        if (tr->midi < 31 || tr->midi > 87 || tr->dur < 2 || tr->dur > 255) bad_range = 1;
+                        if (tr->midi < 31 || tr->midi > 87 || tr->dur < 2) bad_range = 1;
                     } else if (tr->kind == STRIG_STOP) stop_cnt++;
                 }
                 if (g.song_voices > max_voices) max_voices = g.song_voices;
